@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, Tile, daily_seed, generate_level};
+use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, SaveData, Tile, daily_seed, generate_level};
 
 /// Tracks currently held keys and keys newly pressed this frame.
 ///
@@ -90,6 +90,16 @@ struct Player {
     jump_buffer_timer: f32,
 }
 
+/// Which screen the game is showing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Screen {
+    Title,
+    Playing,
+    Paused,
+    GameOver,
+    Victory,
+}
+
 /// The main game state and engine.
 struct Game {
     /// The 2D grid of tiles for the current level.
@@ -124,13 +134,24 @@ struct Game {
     endless: bool,
     /// Level/seed the run started at (game-over restart returns here).
     start_level: u32,
+    screen: Screen,
+    /// Seconds spent in the current level (for best times).
+    level_time: f32,
+    /// Frame counter driving animations.
+    frame: u64,
+    save: SaveData,
+    save_path: Option<std::path::PathBuf>,
+    /// A sound event happened this frame (terminal bell if enabled).
+    pending_bell: bool,
 }
 
 impl Game {
     /// Creates a new game instance, starting at the specified level.
     #[cfg(test)]
     fn new(start_level: u32, config: Config, use_ascii: bool) -> Self {
-        Self::new_with_mode(start_level, config, use_ascii, false)
+        let mut game = Self::new_with_mode(start_level, config, use_ascii, false);
+        game.screen = Screen::Playing;
+        game
     }
 
     fn new_with_mode(start_level: u32, config: Config, use_ascii: bool, endless: bool) -> Self {
@@ -163,9 +184,21 @@ impl Game {
             use_ascii,
             endless,
             start_level,
+            screen: Screen::Title,
+            level_time: 0.0,
+            frame: 0,
+            save: SaveData::default(),
+            save_path: None,
+            pending_bell: false,
         };
         game.init_level();
         game
+    }
+
+    fn persist_save(&self) {
+        if let Some(path) = &self.save_path {
+            let _ = self.save.save_to(path);
+        }
     }
 
     /// Initializes or re-initializes the level based on `current_level`.
@@ -195,6 +228,8 @@ impl Game {
         self.level_complete = false;
         self.death_timer = 0.0;
         self.start_timer = 0.5;
+        self.level_time = 0.0;
+        self.screen = Screen::Playing;
         self.init_level();
         self.message = format!(
             "Level {}: Find the Trophy (*) and then reach the Exit (E)!",
@@ -208,11 +243,52 @@ impl Game {
         let restart_pressed = newly_pressed
             .iter()
             .any(|&k| self.config.key_matches(k, &self.config.keys.restart));
+        let pause_pressed = newly_pressed
+            .iter()
+            .any(|&k| self.config.key_matches(k, &self.config.keys.pause));
+
+        match self.screen {
+            Screen::Title => {
+                if restart_pressed {
+                    self.screen = Screen::Playing;
+                }
+                return;
+            }
+            Screen::Paused => {
+                if pause_pressed || restart_pressed {
+                    self.screen = Screen::Playing;
+                }
+                return;
+            }
+            Screen::GameOver | Screen::Victory => {
+                if restart_pressed {
+                    self.lives = 0; // force full run restart in reset()
+                    self.reset();
+                }
+                return;
+            }
+            Screen::Playing => {
+                if pause_pressed {
+                    self.screen = Screen::Paused;
+                    return;
+                }
+            }
+        }
+        self.frame += 1;
+        if !self.is_dead && !self.level_complete {
+            self.level_time += dt;
+        }
 
         if self.is_dead {
             self.death_timer -= dt;
-            if self.death_timer <= 0.0 && restart_pressed {
-                self.reset();
+            if self.death_timer <= 0.0 {
+                if self.lives <= 0 {
+                    self.save.high_score = self.save.high_score.max(self.score);
+                    self.persist_save();
+                    self.screen = Screen::GameOver;
+                } else if restart_pressed {
+                    self.reset();
+                }
             }
             return;
         }
@@ -224,7 +300,7 @@ impl Game {
                     self.reset();
                 } else {
                     self.won = true;
-                    self.running = false;
+                    self.screen = Screen::Victory;
                 }
             }
             return;
@@ -373,6 +449,7 @@ impl Game {
                     self.player.has_trophy = true;
                     self.level[ty][tx] = Tile::Empty;
                     self.score += 500;
+                    self.pending_bell = true;
                     self.message = format!(
                         "Got the Trophy! +500 points. Now reach the Exit ({})!",
                         if self.use_ascii { "][" } else { "E" }
@@ -380,6 +457,7 @@ impl Game {
                 }
                 Tile::Diamond => {
                     self.score += 100;
+                    self.pending_bell = true;
                     self.level[ty][tx] = Tile::Empty;
                     self.message = "Collected a Diamond! +100 points".to_string();
                 }
@@ -387,6 +465,14 @@ impl Game {
                     if self.player.has_trophy {
                         self.level_complete = true;
                         self.score += 1000;
+                        self.pending_bell = true;
+                        let new_best = self.save.record_completion(
+                            self.current_level,
+                            self.level_time,
+                            self.score,
+                        );
+                        self.persist_save();
+                        let _ = new_best;
                         if self.endless || self.current_level < self.config.max_level {
                             self.message =
                                 "Level Complete! +1000 points. Press ENTER for next level."
@@ -404,6 +490,7 @@ impl Game {
                 }
                 Tile::Hazard => {
                     self.is_dead = true;
+                    self.pending_bell = true;
                     self.death_timer = 0.5;
                     self.lives -= 1;
                     if self.lives > 0 {
@@ -432,13 +519,101 @@ impl Game {
         self.level[ty as usize][tx as usize] == Tile::Wall
     }
 
+    fn paint(&self, code: &str, text: &str) -> String {
+        if self.config.accessibility.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn draw_screen(&self, stdout: &mut io::Stdout) -> io::Result<()> {
+        let lines: Vec<String> = match self.screen {
+            Screen::Title => vec![
+                "RUSTY DAVE".to_string(),
+                String::new(),
+                "Collect the trophy, then reach the exit.".to_string(),
+                "Diamonds +100 | Trophy +500 | Level +1000".to_string(),
+                String::new(),
+                format!(
+                    "Level {}  |  High score: {}",
+                    self.current_level, self.save.high_score
+                ),
+                if self.save.unlocked_level > 1 {
+                    format!(
+                        "Unlocked up to level {} (use --continue)",
+                        self.save.unlocked_level
+                    )
+                } else {
+                    String::new()
+                },
+                String::new(),
+                "Move: Left/Right or A/D   Jump: Up/W/Space".to_string(),
+                "Pause: P   Quit: Esc/Q".to_string(),
+                String::new(),
+                "Press ENTER to play".to_string(),
+            ],
+            Screen::Paused => vec![
+                "PAUSED".to_string(),
+                String::new(),
+                format!(
+                    "Level {}  |  Score: {}  |  Time: {:.1}s",
+                    self.current_level, self.score, self.level_time
+                ),
+                String::new(),
+                "Press P or ENTER to resume, Esc/Q to quit".to_string(),
+            ],
+            Screen::GameOver => vec![
+                "GAME OVER".to_string(),
+                String::new(),
+                format!(
+                    "Score: {}  |  High score: {}",
+                    self.score, self.save.high_score
+                ),
+                format!("Reached level {}", self.current_level),
+                String::new(),
+                "Press ENTER to play again, Esc/Q to quit".to_string(),
+            ],
+            Screen::Victory => vec![
+                "CONGRATULATIONS!".to_string(),
+                String::new(),
+                "You escaped with the trophy!".to_string(),
+                format!(
+                    "Final score: {}  |  High score: {}",
+                    self.score, self.save.high_score
+                ),
+                String::new(),
+                "Press ENTER to play again, Esc/Q to quit".to_string(),
+            ],
+            Screen::Playing => Vec::new(),
+        };
+        let width = LEVEL_WIDTH * if self.use_ascii { 2 } else { 1 };
+        let mut buffer = String::new();
+        for _ in 0..4 {
+            buffer.push_str("\r\n");
+        }
+        for line in &lines {
+            let pad = width.saturating_sub(line.chars().count()) / 2;
+            buffer.push_str(&" ".repeat(pad));
+            buffer.push_str(line);
+            buffer.push_str("\r\n");
+        }
+        queue!(stdout, Print(buffer))?;
+        stdout.flush()
+    }
+
     /// Renders the current game state to the terminal.
     fn draw(&self, stdout: &mut io::Stdout) -> io::Result<()> {
-        queue!(stdout, cursor::MoveTo(0, 0))?;
+        queue!(stdout, cursor::MoveTo(0, 0), Clear(ClearType::All))?;
+        if self.screen != Screen::Playing {
+            return self.draw_screen(stdout);
+        }
 
+        if self.config.accessibility.color {
+            queue!(stdout, SetForegroundColor(Color::Magenta))?;
+        }
         queue!(
             stdout,
-            SetForegroundColor(Color::Magenta),
             Print(format!(
                 "--- RUSTY DAVE - Level {} ---\r\n",
                 self.current_level
@@ -453,45 +628,50 @@ impl Game {
                 if x == self.player.x.floor() as usize && y == self.player.y.floor() as usize {
                     if self.use_ascii {
                         if self.is_dead {
-                            buffer.push_str("\x1b[31mX \x1b[0m"); // Red X for dead Dave
+                            buffer.push_str(&self.paint("31", "X "));
                         } else {
-                            buffer.push_str("\x1b[36m☺ \x1b[0m"); // Cyan Dave (Smile)
+                            buffer.push_str(&self.paint("36", "☺ "));
                         }
                     } else {
                         if self.is_dead {
-                            buffer.push_str("\x1b[31mX\x1b[0m"); // Red X for dead Dave
+                            buffer.push_str(&self.paint("31", "X"));
                         } else {
-                            buffer.push_str("\x1b[36mD\x1b[0m"); // Cyan Dave (Letter D)
+                            buffer.push_str(&self.paint("36", "D"));
                         }
                     }
                 } else {
                     match self.level[y][x] {
                         Tile::Empty => buffer.push_str(if self.use_ascii { "  " } else { " " }),
-                        Tile::Wall => buffer.push_str(if self.use_ascii {
-                            "\x1b[34m██\x1b[0m"
-                        } else {
-                            "\x1b[34m#\x1b[0m"
-                        }),
-                        Tile::Trophy => buffer.push_str(if self.use_ascii {
-                            "\x1b[33m★ \x1b[0m"
-                        } else {
-                            "\x1b[33m*\x1b[0m"
-                        }),
-                        Tile::Exit => buffer.push_str(if self.use_ascii {
-                            "\x1b[32m][\x1b[0m"
-                        } else {
-                            "\x1b[32mE\x1b[0m"
-                        }),
-                        Tile::Hazard => buffer.push_str(if self.use_ascii {
-                            "\x1b[31m▲▲\x1b[0m"
-                        } else {
-                            "\x1b[31m^\x1b[0m"
-                        }),
-                        Tile::Diamond => buffer.push_str(if self.use_ascii {
-                            "\x1b[35m♦ \x1b[0m"
-                        } else {
-                            "\x1b[35m+\x1b[0m"
-                        }),
+                        Tile::Wall => buffer
+                            .push_str(&self.paint("34", if self.use_ascii { "██" } else { "#" })),
+                        Tile::Trophy => {
+                            let glyph = if self.use_ascii {
+                                "★ "
+                            } else if self.config.accessibility.animations
+                                && (self.frame / 30) % 2 == 1
+                            {
+                                "✦"
+                            } else {
+                                "*"
+                            };
+                            buffer.push_str(&self.paint("33", glyph))
+                        }
+                        Tile::Exit => buffer
+                            .push_str(&self.paint("32", if self.use_ascii { "][" } else { "E" })),
+                        Tile::Hazard => buffer
+                            .push_str(&self.paint("31", if self.use_ascii { "▲▲" } else { "^" })),
+                        Tile::Diamond => {
+                            let glyph = if self.use_ascii {
+                                "♦ "
+                            } else if self.config.accessibility.animations
+                                && (self.frame / 20) % 2 == 1
+                            {
+                                "✧"
+                            } else {
+                                "+"
+                            };
+                            buffer.push_str(&self.paint("35", glyph))
+                        }
                     }
                 }
             }
@@ -518,12 +698,16 @@ impl Game {
             cursor::MoveTo(0, (LEVEL_HEIGHT + 2) as u16),
             Clear(ClearType::CurrentLine),
             Print(format!(
-                "Score: {:06} | Lives: {} | Trophy: {} | Pos: ({:.1}, {:.1})",
+                "Score: {:06} | Lives: {} | Trophy: {} | Time: {:.1}s{}",
                 self.score,
-                self.lives,
+                "♥".repeat(self.lives.max(0) as usize),
                 if self.player.has_trophy { "YES" } else { "NO" },
-                self.player.x,
-                self.player.y
+                self.level_time,
+                self.save
+                    .best_times
+                    .get(&self.current_level.to_string())
+                    .map(|best| format!(" | Best: {best:.1}s"))
+                    .unwrap_or_default()
             ))
         )?;
 
@@ -604,6 +788,10 @@ enum CliAction {
         daily: bool,
         endless: bool,
         use_ascii: bool,
+        continue_game: bool,
+        no_color: bool,
+        no_animations: bool,
+        sound: bool,
     },
     Help,
     Version,
@@ -623,6 +811,11 @@ OPTIONS:
     --seed SEED Play the procedurally generated level for SEED (shareable)
     --daily     Play today's daily level (same seed for everyone, UTC)
     --endless   Keep generating levels past the campaign instead of winning
+    --continue  Start at your highest unlocked level
+    --no-color  Disable colours (monochrome/accessibility)
+    --no-animations
+                Disable collectible animations
+    --sound     Terminal-bell sounds on events
     --ascii     Use 2-character ASCII graphics (needs a 120-column terminal)
     -h, --help  Print this help and exit
     -V, --version
@@ -643,12 +836,20 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut daily = false;
     let mut endless = false;
     let mut use_ascii = false;
+    let mut continue_game = false;
+    let mut no_color = false;
+    let mut no_animations = false;
+    let mut sound = false;
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--ascii" => use_ascii = true,
             "--daily" => daily = true,
             "--endless" => endless = true,
+            "--continue" => continue_game = true,
+            "--no-color" => no_color = true,
+            "--no-animations" => no_animations = true,
+            "--sound" => sound = true,
             "--seed" => {
                 let value = iter
                     .next()
@@ -684,6 +885,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         daily,
         endless,
         use_ascii,
+        continue_game,
+        no_color,
+        no_animations,
+        sound,
     })
 }
 
@@ -691,14 +896,38 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
 /// Sets up the terminal, runs the game loop, and cleans up on exit.
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let (requested_level, seed, daily, endless, use_ascii) = match parse_args(&args) {
+    let (
+        requested_level,
+        seed,
+        daily,
+        endless,
+        use_ascii,
+        continue_game,
+        no_color,
+        no_animations,
+        sound,
+    ) = match parse_args(&args) {
         Ok(CliAction::Run {
             level,
             seed,
             daily,
             endless,
             use_ascii,
-        }) => (level, seed, daily, endless, use_ascii),
+            continue_game,
+            no_color,
+            no_animations,
+            sound,
+        }) => (
+            level,
+            seed,
+            daily,
+            endless,
+            use_ascii,
+            continue_game,
+            no_color,
+            no_animations,
+            sound,
+        ),
         Ok(CliAction::Help) => {
             println!("{USAGE}");
             return Ok(());
@@ -720,7 +949,23 @@ fn main() -> io::Result<()> {
         }
     };
     let mut config = config;
-    let start_level = if daily {
+    if no_color {
+        config.accessibility.color = false;
+    }
+    if no_animations {
+        config.accessibility.animations = false;
+    }
+    if sound {
+        config.accessibility.sound = true;
+    }
+    let save_path = SaveData::default_path();
+    let save = save_path
+        .as_deref()
+        .map(SaveData::load_from)
+        .unwrap_or_default();
+    let start_level = if continue_game && seed.is_none() && !daily {
+        save.unlocked_level.clamp(1, config.max_level.max(1))
+    } else if daily {
         let days = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() / 86_400)
@@ -746,6 +991,8 @@ fn main() -> io::Result<()> {
     let mut term_size = terminal::size().unwrap_or((0, 0));
 
     let mut game = Game::new_with_mode(start_level, config, use_ascii, endless);
+    game.save = save;
+    game.save_path = save_path;
     let mut last_tick = Instant::now();
     let release_events = supports_keyboard_enhancement().unwrap_or(false);
     let mut input = InputState::new(release_events);
@@ -796,6 +1043,13 @@ fn main() -> io::Result<()> {
         let held = input.held_keys(Instant::now());
         let newly_pressed = input.take_newly_pressed();
         game.update(dt, &held, &newly_pressed);
+        if game.pending_bell {
+            game.pending_bell = false;
+            if game.config.accessibility.sound {
+                print!("\x07");
+                let _ = stdout.flush();
+            }
+        }
         game.draw(&mut stdout)?;
 
         let elapsed = now.elapsed();
@@ -851,6 +1105,10 @@ mod tests {
                 daily: false,
                 endless: false,
                 use_ascii,
+                continue_game: false,
+                no_color: false,
+                no_animations: false,
+                sound: false,
             })
         };
         assert_eq!(parse_args(&["exe".to_string()]), run(None, false));
@@ -882,7 +1140,11 @@ mod tests {
                 seed: Some(42),
                 daily: false,
                 endless: false,
-                use_ascii: false
+                use_ascii: false,
+                continue_game: false,
+                no_color: false,
+                no_animations: false,
+                sound: false
             })
         );
         assert!(parse_args(&["exe".to_string(), "--seed".to_string()]).is_err());
@@ -1036,10 +1298,34 @@ mod tests {
     #[test]
     fn test_endless_mode_advances_past_max_level() {
         let mut game = Game::new_with_mode(10, Config::default(), false, true);
+        game.screen = Screen::Playing;
         game.level_complete = true;
         let enter: HashSet<KeyCode> = [KeyCode::Enter].into_iter().collect();
         game.update(0.01, &HashSet::new(), &enter);
         assert_eq!(game.current_level, 11);
         assert!(!game.won);
+    }
+
+    #[test]
+    fn test_title_pause_and_game_over_screens() {
+        let enter: HashSet<KeyCode> = [KeyCode::Enter].into_iter().collect();
+        let pause: HashSet<KeyCode> = [KeyCode::Char('p')].into_iter().collect();
+        let mut game = Game::new_with_mode(1, Config::default(), false, false);
+        assert_eq!(game.screen, Screen::Title);
+        game.update(0.01, &HashSet::new(), &enter);
+        assert_eq!(game.screen, Screen::Playing);
+        game.update(0.01, &HashSet::new(), &pause);
+        assert_eq!(game.screen, Screen::Paused);
+        game.update(0.01, &HashSet::new(), &pause);
+        assert_eq!(game.screen, Screen::Playing);
+        // Death with no lives left goes to the game-over screen.
+        game.lives = 0;
+        game.is_dead = true;
+        game.death_timer = 0.0;
+        game.update(0.01, &HashSet::new(), &HashSet::new());
+        assert_eq!(game.screen, Screen::GameOver);
+        game.update(0.01, &HashSet::new(), &enter);
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.lives, 3);
     }
 }
