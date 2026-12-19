@@ -18,7 +18,7 @@ cargo run -- --seed 42   # play/share a specific seed
 cargo run -- --endless   # endless mode past the campaign
 ```
 
-Prebuilt binaries and `cargo install` support are planned; see the project milestones.
+Prebuilt binaries for Linux, macOS and Windows are attached to each [GitHub release](https://github.com/pillow34/rustydave/releases) — download, extract, and run `./rustydave` (keep `config.toml` next to it if you want to customise). With Rust installed you can also `cargo install --git https://github.com/pillow34/rustydave`.
 
 ## Gameplay
 
