@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rustydave::{
     Config, LEVEL_HEIGHT, LEVEL_WIDTH, PaletteColor, SaveData, Tile, daily_seed, generate_level,
-    theme_for_level,
+    solvable_seed_for, theme_for_level,
 };
 
 /// Tracks currently held keys and keys newly pressed this frame.
@@ -259,7 +259,8 @@ impl Game {
     /// Initializes or re-initializes the level based on `current_level`.
     /// Generates a new procedural layout and positions the player.
     fn init_level(&mut self) {
-        let (level, (px, py)) = generate_level(self.current_level);
+        let seed = solvable_seed_for(self.current_level, &self.config);
+        let (level, (px, py)) = generate_level(seed);
         self.level = level;
         self.player.x = px;
         self.player.y = py;

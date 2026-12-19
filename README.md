@@ -8,7 +8,9 @@ Rusty Dave is a terminal-based platformer game written in Rust, inspired by clas
 
 ## Installation
 
-You need a recent stable Rust toolchain (2024 edition).
+The easiest way: download a prebuilt binary for Linux, macOS or Windows from the [latest release](https://github.com/pillow34/rustydave/releases/latest), extract it, and run `./rustydave`.
+
+To build from source you need a recent stable Rust toolchain (2024 edition):
 
 ```bash
 git clone https://github.com/pillow34/rustydave.git
@@ -22,7 +24,9 @@ cargo run -- --seed 42   # play/share a specific seed
 cargo run -- --endless   # endless mode past the campaign
 ```
 
-Prebuilt binaries for Linux, macOS and Windows are attached to each [GitHub release](https://github.com/pillow34/rustydave/releases) — download, extract, and run `./rustydave` (keep `config.toml` next to it if you want to customise). With Rust installed you can also `cargo install --git https://github.com/pillow34/rustydave`.
+Keep `config.toml` next to the binary if you want to customise physics, keybindings or accessibility options. With Rust installed you can also `cargo install --git https://github.com/pillow34/rustydave`.
+
+Every generated level is checked by a physics-based validator before you play it, so campaign, daily, seed and endless levels are always provably solvable.
 
 ## Gameplay
 

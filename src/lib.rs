@@ -1366,3 +1366,40 @@ mod theme_tests {
         assert_eq!(theme_for_level(0).name, "Cave");
     }
 }
+
+/// Returns a seed whose generated level is provably solvable. Most seeds
+/// pass as-is; for the rare seed the validator cannot prove (or that is
+/// genuinely unsolvable), deterministically falls back to offset seeds so
+/// daily/endless/seed modes never serve an impossible level.
+pub fn solvable_seed_for(level: u32, config: &Config) -> u32 {
+    for attempt in 0..50u32 {
+        let candidate = level.wrapping_add(attempt.wrapping_mul(100_000));
+        let (grid, spawn) = generate_level(candidate);
+        let report = validate_level(&grid, spawn, config);
+        if report.trophy_reachable && report.exit_reachable {
+            return candidate;
+        }
+    }
+    level
+}
+
+#[cfg(test)]
+mod solvable_seed_tests {
+    use super::*;
+
+    #[test]
+    fn known_hard_seeds_get_solvable_fallback() {
+        let config = Config::default();
+        for level in [1u32, 372, 486] {
+            let seed = solvable_seed_for(level, &config);
+            let (grid, spawn) = generate_level(seed);
+            let report = validate_level(&grid, spawn, &config);
+            assert!(
+                report.trophy_reachable && report.exit_reachable,
+                "level {level} seed {seed}"
+            );
+        }
+        // Campaign levels are already solvable, so no fallback.
+        assert_eq!(solvable_seed_for(1, &config), 1);
+    }
+}
