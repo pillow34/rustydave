@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-19
+
+### Added
+- Graphics polish: diff renderer (no flicker), truecolor with 16-colour fallback.
+- Five per-level themes (Cave, Forest, Lava, Ice, Night), block tile art with highlighted platform tops, parallax star/silhouette background.
+- Animated Dave: facing, run cycle, jump/fall poses, blink, death pose.
+- Particles, level-start wipe transition, optional screen shake; ASCII-art title logo.
+- Gameplay GIFs in the README.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added
