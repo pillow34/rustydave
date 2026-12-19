@@ -1250,3 +1250,119 @@ mod save_tests {
         assert_eq!(SaveData::load_from(path), SaveData::default());
     }
 }
+
+/// A colour with a truecolor value and a 16-colour ANSI fallback code.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaletteColor {
+    pub rgb: (u8, u8, u8),
+    pub ansi: u8,
+}
+
+const fn pc(r: u8, g: u8, b: u8, ansi: u8) -> PaletteColor {
+    PaletteColor {
+        rgb: (r, g, b),
+        ansi,
+    }
+}
+
+/// Visual theme for a level. Purely cosmetic; never affects gameplay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Theme {
+    pub name: &'static str,
+    pub wall: PaletteColor,
+    pub wall_top: PaletteColor,
+    pub hazard: PaletteColor,
+    pub trophy: PaletteColor,
+    pub exit: PaletteColor,
+    pub diamond: PaletteColor,
+    pub dave: PaletteColor,
+    pub accent: PaletteColor,
+    pub background: PaletteColor,
+    pub silhouette: PaletteColor,
+}
+
+pub const THEMES: [Theme; 5] = [
+    Theme {
+        name: "Cave",
+        wall: pc(70, 90, 160, 34),
+        wall_top: pc(130, 160, 230, 94),
+        hazard: pc(230, 60, 60, 31),
+        trophy: pc(250, 210, 60, 33),
+        exit: pc(60, 220, 120, 32),
+        diamond: pc(220, 110, 240, 35),
+        dave: pc(60, 220, 230, 36),
+        accent: pc(200, 120, 255, 35),
+        background: pc(16, 18, 34, 30),
+        silhouette: pc(34, 40, 70, 90),
+    },
+    Theme {
+        name: "Forest",
+        wall: pc(90, 130, 70, 32),
+        wall_top: pc(150, 210, 110, 92),
+        hazard: pc(240, 90, 60, 31),
+        trophy: pc(250, 210, 60, 33),
+        exit: pc(255, 240, 160, 93),
+        diamond: pc(110, 220, 255, 96),
+        dave: pc(255, 180, 80, 93),
+        accent: pc(140, 230, 140, 92),
+        background: pc(14, 30, 22, 30),
+        silhouette: pc(30, 60, 42, 90),
+    },
+    Theme {
+        name: "Lava",
+        wall: pc(120, 70, 60, 31),
+        wall_top: pc(240, 130, 60, 91),
+        hazard: pc(255, 60, 40, 91),
+        trophy: pc(255, 230, 120, 93),
+        exit: pc(120, 255, 200, 96),
+        diamond: pc(255, 160, 220, 95),
+        dave: pc(120, 230, 255, 96),
+        accent: pc(255, 150, 80, 93),
+        background: pc(34, 14, 14, 30),
+        silhouette: pc(70, 32, 28, 90),
+    },
+    Theme {
+        name: "Ice",
+        wall: pc(120, 170, 220, 94),
+        wall_top: pc(220, 245, 255, 97),
+        hazard: pc(240, 80, 120, 95),
+        trophy: pc(250, 210, 60, 33),
+        exit: pc(80, 255, 170, 92),
+        diamond: pc(170, 140, 255, 95),
+        dave: pc(255, 120, 90, 91),
+        accent: pc(170, 225, 255, 96),
+        background: pc(18, 28, 44, 30),
+        silhouette: pc(44, 66, 96, 90),
+    },
+    Theme {
+        name: "Night",
+        wall: pc(90, 80, 150, 35),
+        wall_top: pc(170, 150, 240, 95),
+        hazard: pc(255, 90, 90, 91),
+        trophy: pc(255, 225, 100, 93),
+        exit: pc(110, 255, 190, 92),
+        diamond: pc(140, 240, 255, 96),
+        dave: pc(255, 210, 120, 93),
+        accent: pc(190, 170, 255, 95),
+        background: pc(10, 10, 26, 30),
+        silhouette: pc(30, 30, 58, 90),
+    },
+];
+
+/// Theme for a level/seed number: campaign levels cycle through themes.
+pub fn theme_for_level(level: u32) -> &'static Theme {
+    &THEMES[((level.max(1) - 1) % THEMES.len() as u32) as usize]
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn themes_cycle_by_level() {
+        assert_eq!(theme_for_level(1).name, "Cave");
+        assert_eq!(theme_for_level(2).name, "Forest");
+        assert_eq!(theme_for_level(6).name, "Cave");
+        assert_eq!(theme_for_level(0).name, "Cave");
+    }
+}
