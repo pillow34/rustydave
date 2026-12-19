@@ -507,7 +507,7 @@ fn parse_args(args: &[String], max_level: u32) -> (u32, bool) {
         if arg == "--ascii" {
             use_ascii = true;
         } else if let Ok(level) = arg.parse::<u32>() {
-            start_level = level.clamp(1, max_level);
+            start_level = level.clamp(1, max_level.max(1));
         }
     }
     (start_level, use_ascii)
@@ -516,6 +516,16 @@ fn parse_args(args: &[String], max_level: u32) -> (u32, bool) {
 /// Entry point for the Rusty Dave game.
 /// Sets up the terminal, runs the game loop, and cleans up on exit.
 fn main() -> io::Result<()> {
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            std::process::exit(2);
+        }
+    };
+    let args: Vec<String> = std::env::args().collect();
+    let (start_level, use_ascii) = parse_args(&args, config.max_level);
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(
@@ -531,10 +541,6 @@ fn main() -> io::Result<()> {
         stdout,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
     );
-
-    let config = Config::load();
-    let args: Vec<String> = std::env::args().collect();
-    let (start_level, use_ascii) = parse_args(&args, config.max_level);
 
     let mut game = Game::new(start_level, config, use_ascii);
     let mut last_tick = Instant::now();
@@ -629,6 +635,11 @@ mod tests {
         assert_eq!(
             parse_args(&["exe".to_string(), "20".to_string()], max),
             (max, false)
+        );
+        // A zero max_level (rejected by config validation) must not panic.
+        assert_eq!(
+            parse_args(&["exe".to_string(), "5".to_string()], 0),
+            (1, false)
         );
         assert_eq!(
             parse_args(&["exe".to_string(), "--ascii".to_string()], max),
