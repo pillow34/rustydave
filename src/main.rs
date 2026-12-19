@@ -5,7 +5,7 @@ use crossterm::{
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
-    style::{Color, Print, ResetColor, SetForegroundColor},
+    style::Print,
     terminal::{
         self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
         enable_raw_mode, supports_keyboard_enhancement,
@@ -15,7 +15,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, SaveData, Tile, daily_seed, generate_level};
+use rustydave::{
+    Config, LEVEL_HEIGHT, LEVEL_WIDTH, PaletteColor, SaveData, Tile, daily_seed, generate_level,
+    theme_for_level,
+};
 
 /// Tracks currently held keys and keys newly pressed this frame.
 ///
@@ -143,6 +146,9 @@ struct Game {
     save_path: Option<std::path::PathBuf>,
     /// A sound event happened this frame (terminal bell if enabled).
     pending_bell: bool,
+    prev_frame: Option<Frame>,
+    truecolor: bool,
+    facing: i8,
 }
 
 impl Game {
@@ -190,6 +196,11 @@ impl Game {
             save: SaveData::default(),
             save_path: None,
             pending_bell: false,
+            prev_frame: None,
+            truecolor: std::env::var("COLORTERM")
+                .map(|v| v == "truecolor" || v == "24bit")
+                .unwrap_or(false),
+            facing: 1,
         };
         game.init_level();
         game
@@ -345,6 +356,11 @@ impl Game {
             } else {
                 self.config.physics.accel_air
             };
+            if target_vx > 0.0 {
+                self.facing = 1;
+            } else if target_vx < 0.0 {
+                self.facing = -1;
+            }
             if self.player.vx < target_vx {
                 self.player.vx = (self.player.vx + accel * dt).min(target_vx);
             } else if self.player.vx > target_vx {
@@ -519,15 +535,193 @@ impl Game {
         self.level[ty as usize][tx as usize] == Tile::Wall
     }
 
-    fn paint(&self, code: &str, text: &str) -> String {
-        if self.config.accessibility.color {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_string()
+    fn cell(&self, text: &str, color: Option<PaletteColor>) -> Cell {
+        Cell {
+            text: text.to_string(),
+            fg: if self.config.accessibility.color {
+                color
+            } else {
+                None
+            },
+            bg: None,
         }
     }
 
-    fn draw_screen(&self, stdout: &mut io::Stdout) -> io::Result<()> {
+    fn bg_cell(&self, text: &str, fg: Option<PaletteColor>, bg: PaletteColor) -> Cell {
+        Cell {
+            text: text.to_string(),
+            fg: if self.config.accessibility.color {
+                fg
+            } else {
+                None
+            },
+            bg: if self.config.accessibility.color {
+                Some(bg)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Dave's glyph(s) for the current animation state.
+    fn dave_glyph(&self) -> &'static str {
+        let anim = self.config.accessibility.animations;
+        if self.is_dead {
+            return if self.use_ascii { "✕ " } else { "✕" };
+        }
+        let airborne = !self.player.on_ground;
+        let running = self.player.vx.abs() > 0.5;
+        if self.use_ascii {
+            if airborne {
+                if self.player.vy < 0.0 {
+                    "☺↑"
+                } else {
+                    "☺↓"
+                }
+            } else if running && anim {
+                match (self.frame / 6) % 2 {
+                    0 => "☺/",
+                    _ => "☺\\",
+                }
+            } else if anim && (self.frame / 90).is_multiple_of(20) {
+                "- " // blink
+            } else {
+                "☺ "
+            }
+        } else if airborne {
+            if self.facing < 0 { "◐" } else { "◑" }
+        } else if running && anim && (self.frame / 6) % 2 == 1 {
+            "d"
+        } else {
+            "D"
+        }
+    }
+
+    fn build_frame(&self) -> Frame {
+        let theme = theme_for_level(self.current_level);
+        let width = LEVEL_WIDTH * if self.use_ascii { 2 } else { 1 };
+        let blank = |game: &Game| vec![game.cell(" ", None); width];
+        if self.screen != Screen::Playing {
+            return self.build_screen_frame(width);
+        }
+        let mut frame: Frame = Vec::new();
+        // Header
+        let mut header = blank(self);
+        let title = format!(
+            "--- RUSTY DAVE - Level {} ({}) ---",
+            self.current_level, theme.name
+        );
+        for (i, ch) in title.chars().enumerate() {
+            if i < width {
+                header[i] = self.cell(&ch.to_string(), Some(theme.accent));
+            }
+        }
+        frame.push(header);
+        // Level
+        for y in 0..LEVEL_HEIGHT {
+            let mut row: Vec<Cell> = Vec::with_capacity(width);
+            for x in 0..LEVEL_WIDTH {
+                let is_dave =
+                    x == self.player.x.floor() as usize && y == self.player.y.floor() as usize;
+                if is_dave {
+                    let glyph = self.dave_glyph();
+                    let color = if self.is_dead {
+                        theme.hazard
+                    } else {
+                        theme.dave
+                    };
+                    for ch in glyph.chars() {
+                        row.push(self.bg_cell(&ch.to_string(), Some(color), theme.background));
+                    }
+                    if !self.use_ascii && glyph.chars().count() == 0 {
+                        row.push(self.cell(" ", None));
+                    }
+                    continue;
+                }
+                let top_surface = y == 0 || self.level[y - 1][x] != Tile::Wall;
+                let (glyph, color): (&str, Option<PaletteColor>) = match self.level[y][x] {
+                    Tile::Empty => (if self.use_ascii { "  " } else { " " }, None),
+                    Tile::Wall => {
+                        if top_surface {
+                            (
+                                if self.use_ascii { "▀▀" } else { "▀" },
+                                Some(theme.wall_top),
+                            )
+                        } else {
+                            (if self.use_ascii { "██" } else { "█" }, Some(theme.wall))
+                        }
+                    }
+                    Tile::Trophy => {
+                        let g = if self.use_ascii {
+                            "★ "
+                        } else if self.config.accessibility.animations && (self.frame / 30) % 2 == 1
+                        {
+                            "✦"
+                        } else {
+                            "★"
+                        };
+                        (g, Some(theme.trophy))
+                    }
+                    Tile::Exit => (if self.use_ascii { "][" } else { "▣" }, Some(theme.exit)),
+                    Tile::Hazard => (if self.use_ascii { "▲▲" } else { "▲" }, Some(theme.hazard)),
+                    Tile::Diamond => {
+                        let g = if self.use_ascii {
+                            "♦ "
+                        } else if self.config.accessibility.animations && (self.frame / 20) % 2 == 1
+                        {
+                            "✧"
+                        } else {
+                            "♦"
+                        };
+                        (g, Some(theme.diamond))
+                    }
+                };
+                for ch in glyph.chars() {
+                    row.push(self.bg_cell(&ch.to_string(), color, theme.background));
+                }
+            }
+            row.truncate(width);
+            while row.len() < width {
+                row.push(self.cell(" ", None));
+            }
+            frame.push(row);
+        }
+        // Message + HUD
+        for text in [
+            self.message.clone(),
+            format!(
+                "Score: {:06} | Lives: {} | Trophy: {} | Time: {:.1}s{}",
+                self.score,
+                "♥".repeat(self.lives.max(0) as usize),
+                if self.player.has_trophy { "YES" } else { "NO" },
+                self.level_time,
+                self.save
+                    .best_times
+                    .get(&self.current_level.to_string())
+                    .map(|best| format!(" | Best: {best:.1}s"))
+                    .unwrap_or_default()
+            ),
+        ] {
+            let mut row = blank(self);
+            let color = if self.is_dead {
+                Some(theme.hazard)
+            } else if self.level_complete {
+                Some(theme.exit)
+            } else {
+                None
+            };
+            for (i, ch) in text.chars().enumerate() {
+                if i < width {
+                    row[i] = self.cell(&ch.to_string(), color);
+                }
+            }
+            frame.push(row);
+        }
+        frame
+    }
+
+    fn build_screen_frame(&self, width: usize) -> Frame {
+        let theme = theme_for_level(self.current_level);
         let lines: Vec<String> = match self.screen {
             Screen::Title => vec![
                 "RUSTY DAVE".to_string(),
@@ -536,8 +730,8 @@ impl Game {
                 "Diamonds +100 | Trophy +500 | Level +1000".to_string(),
                 String::new(),
                 format!(
-                    "Level {}  |  High score: {}",
-                    self.current_level, self.save.high_score
+                    "Level {} ({})  |  High score: {}",
+                    self.current_level, theme.name, self.save.high_score
                 ),
                 if self.save.unlocked_level > 1 {
                     format!(
@@ -587,133 +781,118 @@ impl Game {
             ],
             Screen::Playing => Vec::new(),
         };
-        let width = LEVEL_WIDTH * if self.use_ascii { 2 } else { 1 };
-        let mut buffer = String::new();
+        let mut frame: Frame = Vec::new();
         for _ in 0..4 {
-            buffer.push_str("\r\n");
+            frame.push(vec![self.cell(" ", None); width]);
         }
         for line in &lines {
+            let mut row = vec![self.cell(" ", None); width];
             let pad = width.saturating_sub(line.chars().count()) / 2;
-            buffer.push_str(&" ".repeat(pad));
-            buffer.push_str(line);
-            buffer.push_str("\r\n");
-        }
-        queue!(stdout, Print(buffer))?;
-        stdout.flush()
-    }
-
-    /// Renders the current game state to the terminal.
-    fn draw(&self, stdout: &mut io::Stdout) -> io::Result<()> {
-        queue!(stdout, cursor::MoveTo(0, 0), Clear(ClearType::All))?;
-        if self.screen != Screen::Playing {
-            return self.draw_screen(stdout);
-        }
-
-        if self.config.accessibility.color {
-            queue!(stdout, SetForegroundColor(Color::Magenta))?;
-        }
-        queue!(
-            stdout,
-            Print(format!(
-                "--- RUSTY DAVE - Level {} ---\r\n",
-                self.current_level
-            )),
-            ResetColor
-        )?;
-
-        let mut buffer = String::with_capacity(LEVEL_WIDTH * LEVEL_HEIGHT * 10);
-
-        for y in 0..LEVEL_HEIGHT {
-            for x in 0..LEVEL_WIDTH {
-                if x == self.player.x.floor() as usize && y == self.player.y.floor() as usize {
-                    if self.use_ascii {
-                        if self.is_dead {
-                            buffer.push_str(&self.paint("31", "X "));
-                        } else {
-                            buffer.push_str(&self.paint("36", "☺ "));
-                        }
-                    } else {
-                        if self.is_dead {
-                            buffer.push_str(&self.paint("31", "X"));
-                        } else {
-                            buffer.push_str(&self.paint("36", "D"));
-                        }
-                    }
-                } else {
-                    match self.level[y][x] {
-                        Tile::Empty => buffer.push_str(if self.use_ascii { "  " } else { " " }),
-                        Tile::Wall => buffer
-                            .push_str(&self.paint("34", if self.use_ascii { "██" } else { "#" })),
-                        Tile::Trophy => {
-                            let glyph = if self.use_ascii {
-                                "★ "
-                            } else if self.config.accessibility.animations
-                                && (self.frame / 30) % 2 == 1
-                            {
-                                "✦"
-                            } else {
-                                "*"
-                            };
-                            buffer.push_str(&self.paint("33", glyph))
-                        }
-                        Tile::Exit => buffer
-                            .push_str(&self.paint("32", if self.use_ascii { "][" } else { "E" })),
-                        Tile::Hazard => buffer
-                            .push_str(&self.paint("31", if self.use_ascii { "▲▲" } else { "^" })),
-                        Tile::Diamond => {
-                            let glyph = if self.use_ascii {
-                                "♦ "
-                            } else if self.config.accessibility.animations
-                                && (self.frame / 20) % 2 == 1
-                            {
-                                "✧"
-                            } else {
-                                "+"
-                            };
-                            buffer.push_str(&self.paint("35", glyph))
-                        }
-                    }
+            for (i, ch) in line.chars().enumerate() {
+                if pad + i < width {
+                    row[pad + i] = self.cell(&ch.to_string(), Some(theme.accent));
                 }
             }
-            buffer.push_str("\r\n");
+            frame.push(row);
         }
-
-        queue!(
-            stdout,
-            Print(buffer),
-            cursor::MoveTo(0, (LEVEL_HEIGHT + 1) as u16),
-            Clear(ClearType::CurrentLine),
-        )?;
-
-        if self.is_dead {
-            queue!(stdout, SetForegroundColor(Color::Red))?;
-        } else if self.level_complete {
-            queue!(stdout, SetForegroundColor(Color::Green))?;
+        while frame.len() < LEVEL_HEIGHT + 3 {
+            frame.push(vec![self.cell(" ", None); width]);
         }
+        frame
+    }
 
-        queue!(
-            stdout,
-            Print(&self.message),
-            ResetColor,
-            cursor::MoveTo(0, (LEVEL_HEIGHT + 2) as u16),
-            Clear(ClearType::CurrentLine),
-            Print(format!(
-                "Score: {:06} | Lives: {} | Trophy: {} | Time: {:.1}s{}",
-                self.score,
-                "♥".repeat(self.lives.max(0) as usize),
-                if self.player.has_trophy { "YES" } else { "NO" },
-                self.level_time,
-                self.save
-                    .best_times
-                    .get(&self.current_level.to_string())
-                    .map(|best| format!(" | Best: {best:.1}s"))
-                    .unwrap_or_default()
-            ))
-        )?;
-
+    /// Renders the current frame, emitting only cells that changed since
+    /// the previous frame (no full-screen clear, so no flicker).
+    fn draw(&mut self, stdout: &mut io::Stdout) -> io::Result<()> {
+        let frame = self.build_frame();
+        let mut out = String::new();
+        for (y, row) in frame.iter().enumerate() {
+            let mut x = 0;
+            while x < row.len() {
+                let changed = self
+                    .prev_frame
+                    .as_ref()
+                    .and_then(|prev| prev.get(y))
+                    .and_then(|prev_row| prev_row.get(x))
+                    .map(|prev_cell| prev_cell != &row[x])
+                    .unwrap_or(true);
+                if !changed {
+                    x += 1;
+                    continue;
+                }
+                out.push_str(&format!("\x1b[{};{}H", y + 1, x + 1));
+                let mut last_style: Option<(Option<PaletteColor>, Option<PaletteColor>)> = None;
+                while x < row.len() {
+                    let cell = &row[x];
+                    let cell_changed = self
+                        .prev_frame
+                        .as_ref()
+                        .and_then(|prev| prev.get(y))
+                        .and_then(|prev_row| prev_row.get(x))
+                        .map(|prev_cell| prev_cell != cell)
+                        .unwrap_or(true);
+                    if !cell_changed {
+                        break;
+                    }
+                    let style = (cell.fg, cell.bg);
+                    if last_style != Some(style) {
+                        out.push_str(&style_escape(cell.fg, cell.bg, self.truecolor));
+                        last_style = Some(style);
+                    }
+                    out.push_str(&cell.text);
+                    x += 1;
+                }
+            }
+        }
+        out.push_str("\x1b[0m");
+        queue!(stdout, Print(out))?;
         stdout.flush()?;
+        self.prev_frame = Some(frame);
         Ok(())
     }
+}
+
+/// One terminal cell in a rendered frame.
+#[derive(Debug, Clone, PartialEq)]
+struct Cell {
+    text: String,
+    fg: Option<PaletteColor>,
+    bg: Option<PaletteColor>,
+}
+
+type Frame = Vec<Vec<Cell>>;
+
+fn style_escape(fg: Option<PaletteColor>, bg: Option<PaletteColor>, truecolor: bool) -> String {
+    let mut s = String::from("\x1b[0m");
+    if let Some(c) = fg {
+        if truecolor {
+            s.push_str(&format!("\x1b[38;2;{};{};{}m", c.rgb.0, c.rgb.1, c.rgb.2));
+        } else {
+            s.push_str(&format!("\x1b[{}m", c.ansi));
+        }
+    }
+    if let Some(c) = bg {
+        if truecolor {
+            s.push_str(&format!("\x1b[48;2;{};{};{}m", c.rgb.0, c.rgb.1, c.rgb.2));
+        } else {
+            s.push_str(&format!("\x1b[{}m", c.ansi + 10));
+        }
+    }
+    s
+}
+
+/// Number of cells that differ between two frames (renderer test helper).
+#[cfg(test)]
+fn count_changed(prev: &Frame, next: &Frame) -> usize {
+    let mut n = 0;
+    for (y, row) in next.iter().enumerate() {
+        for (x, cell) in row.iter().enumerate() {
+            if prev.get(y).and_then(|r| r.get(x)) != Some(cell) {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 /// Restores the terminal when dropped, including on error or panic paths
@@ -1006,6 +1185,7 @@ fn main() -> io::Result<()> {
             match event::read()? {
                 Event::Resize(width, height) => {
                     term_size = (width, height);
+                    game.prev_frame = None;
                     queue!(stdout, Clear(ClearType::All))?;
                 }
                 Event::Key(key_event) => {
@@ -1035,6 +1215,7 @@ fn main() -> io::Result<()> {
         }
 
         if !terminal_fits(term_size, use_ascii) {
+            game.prev_frame = None;
             draw_too_small(&mut stdout, term_size, use_ascii)?;
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -1327,5 +1508,35 @@ mod tests {
         game.update(0.01, &HashSet::new(), &enter);
         assert_eq!(game.screen, Screen::Playing);
         assert_eq!(game.lives, 3);
+    }
+
+    #[test]
+    fn test_diff_renderer_only_changed_cells() {
+        let mut game = Game::new(1, Config::default(), false);
+        let frame1 = game.build_frame();
+        let frame2 = game.build_frame();
+        assert_eq!(count_changed(&frame1, &frame2), 0);
+        game.score += 100;
+        let frame3 = game.build_frame();
+        let changed = count_changed(&frame1, &frame3);
+        assert!(changed > 0 && changed < 20, "changed={changed}");
+        // Header shows the theme name.
+        let header: String = frame1[0].iter().map(|c| c.text.as_str()).collect();
+        assert!(header.contains("Cave"), "{header}");
+    }
+
+    #[test]
+    fn test_dave_sprite_states() {
+        let mut game = Game::new(1, Config::default(), false);
+        game.player.on_ground = true;
+        game.player.vx = 0.0;
+        assert_eq!(game.dave_glyph(), "D");
+        game.player.on_ground = false;
+        game.facing = 1;
+        assert_eq!(game.dave_glyph(), "◑");
+        game.facing = -1;
+        assert_eq!(game.dave_glyph(), "◐");
+        game.is_dead = true;
+        assert_eq!(game.dave_glyph(), "✕");
     }
 }
