@@ -34,6 +34,8 @@ pub struct PhysicsConfig {
     pub jump_release_gravity_mult: f32,
     /// Friction applied when no horizontal input is given.
     pub friction: f32,
+    /// Maximum downward velocity (terminal velocity).
+    pub max_fall_speed: f32,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -80,6 +82,7 @@ impl Default for PhysicsConfig {
             jump_buffer_time: 0.1,
             jump_release_gravity_mult: 3.0,
             friction: 400.0,
+            max_fall_speed: 50.0,
         }
     }
 }
@@ -138,7 +141,7 @@ impl Config {
             return Err("max_level must be at least 1".to_string());
         }
         let p = &self.physics;
-        let checks: [(&str, bool); 9] = [
+        let checks: [(&str, bool); 10] = [
             ("physics.target_vx must be positive", p.target_vx > 0.0),
             (
                 "physics.accel_ground must not be negative",
@@ -160,6 +163,10 @@ impl Config {
                 p.jump_release_gravity_mult >= 1.0,
             ),
             ("physics.friction must not be negative", p.friction >= 0.0),
+            (
+                "physics.max_fall_speed must be positive",
+                p.max_fall_speed > 0.0,
+            ),
         ];
         for (message, ok) in checks {
             if !ok {

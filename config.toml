@@ -10,6 +10,7 @@ coyote_time = 0.1
 jump_buffer_time = 0.1
 jump_release_gravity_mult = 3.0
 friction = 400.0
+max_fall_speed = 50.0
 
 [keys]
 left = ["Left", "a", "A"]
