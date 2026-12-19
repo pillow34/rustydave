@@ -2,6 +2,11 @@
 name = "rustydave"
 version = "0.1.1"
 edition = "2024"
+description = "A terminal-based platformer game written in Rust"
+license = "MIT"
+repository = "https://github.com/pillow34/rustydave"
+keywords = ["game", "terminal", "platformer", "tui"]
+categories = ["games"]
 
 [dependencies]
 crossterm = "0.29.0"

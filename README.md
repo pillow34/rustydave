@@ -2,6 +2,20 @@
 
 Rusty Dave is a terminal-based platformer game written in Rust, inspired by classic games like "Dangerous Dave". It features procedural level generation, simple physics, and retro terminal graphics.
 
+## Installation
+
+You need a recent stable Rust toolchain (2024 edition).
+
+```bash
+git clone https://github.com/pillow34/rustydave.git
+cd rustydave
+cargo run              # classic graphics
+cargo run -- --ascii   # ASCII graphics
+cargo run -- 3         # start at level 3
+```
+
+Prebuilt binaries and `cargo install` support are planned; see the project milestones.
+
 ## Gameplay
 
 In Rusty Dave, you control Dave through a series of levels. Your objective in each level is:
@@ -149,3 +163,11 @@ This tool uses Breadth-First Search (BFS) to simulate player movement and ensure
 ## License
 
 This project is open-source. Feel free to explore and modify!
+
+## Contributing
+
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing and pull request guidelines, and check the [issues](https://github.com/pillow34/rustydave/issues) and [milestones](https://github.com/pillow34/rustydave/milestones) for the roadmap.
+
+## License
+
+Rusty Dave is open source under the [MIT License](LICENSE).

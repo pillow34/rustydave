@@ -1,4 +1,7 @@
-use rustydave::{generate_level, Tile, LEVEL_WIDTH, LEVEL_HEIGHT, Config};
+// Grid coordinates are clearer as index loops in this codebase.
+#![allow(clippy::needless_range_loop)]
+
+use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, Tile, generate_level};
 use std::collections::VecDeque;
 
 fn main() {
@@ -18,15 +21,21 @@ fn main() {
                 if level[y][x] == Tile::Trophy {
                     trophy_pos = Some((x, y));
                     if y + 1 >= LEVEL_HEIGHT || level[y + 1][x] != Tile::Wall {
-                        println!("Seed {}: Trophy at ({}, {}) has no platform below!", seed, x, y);
+                        println!(
+                            "Seed {}: Trophy at ({}, {}) has no platform below!",
+                            seed, x, y
+                        );
                         seed_failed = true;
                     }
                 }
                 if level[y][x] == Tile::Exit {
                     exit_pos = Some((x, y));
                     if y + 1 >= LEVEL_HEIGHT || level[y + 1][x] != Tile::Wall {
-                         println!("Seed {}: Exit at ({}, {}) has no platform below!", seed, x, y);
-                         seed_failed = true;
+                        println!(
+                            "Seed {}: Exit at ({}, {}) has no platform below!",
+                            seed, x, y
+                        );
+                        seed_failed = true;
                     }
                 }
             }
@@ -44,13 +53,20 @@ fn main() {
         // 2. Player Start Safety
         let p_tx = px.floor() as usize;
         let p_ty = py.floor() as usize;
-        if p_tx >= LEVEL_WIDTH || p_ty >= LEVEL_HEIGHT || level[p_ty][p_tx] == Tile::Wall || level[p_ty][p_tx] == Tile::Hazard {
-            println!("Seed {}: Player starts in dangerous location ({}, {})", seed, px, py);
+        if p_tx >= LEVEL_WIDTH
+            || p_ty >= LEVEL_HEIGHT
+            || level[p_ty][p_tx] == Tile::Wall
+            || level[p_ty][p_tx] == Tile::Hazard
+        {
+            println!(
+                "Seed {}: Player starts in dangerous location ({}, {})",
+                seed, px, py
+            );
             seed_failed = true;
         }
 
         // 3. Hazard Rule Checks
-        // Rules: 
+        // Rules:
         // - Single or double hazards only (max 2 consecutive)
         // - Separated by at least 3 blocks
         // - Not more than 4 hazards in any 15-block horizontal range
@@ -64,10 +80,13 @@ fn main() {
                         x += 1;
                     }
                     if count > 2 {
-                        println!("Seed {}: Too many consecutive hazards at y={}! Found {}", seed, y, count);
+                        println!(
+                            "Seed {}: Too many consecutive hazards at y={}! Found {}",
+                            seed, y, count
+                        );
                         seed_failed = true;
                     }
-                    
+
                     // Separation check: peek ahead for next hazard
                     let mut space = 0;
                     let sep_start = x;
@@ -76,7 +95,10 @@ fn main() {
                         x += 1;
                     }
                     if x < LEVEL_WIDTH && level[y][x] == Tile::Hazard && space < 3 {
-                        println!("Seed {}: Hazards too close together at y={}! Space was only {} blocks", seed, y, space);
+                        println!(
+                            "Seed {}: Hazards too close together at y={}! Space was only {} blocks",
+                            seed, y, space
+                        );
                         seed_failed = true;
                     }
                     // Backtrack to just after the hazard block to continue scanning from there
@@ -85,7 +107,7 @@ fn main() {
                     x += 1;
                 }
             }
-            
+
             // Density check: sliding window of 15 tiles
             for start_x in 0..=(LEVEL_WIDTH as i32 - 15).max(0) as usize {
                 let mut hazard_count = 0;
@@ -95,7 +117,13 @@ fn main() {
                     }
                 }
                 if hazard_count > 4 {
-                    println!("Seed {}: Hazard density too high at y={}, x range {}..{}", seed, y, start_x, start_x + 15);
+                    println!(
+                        "Seed {}: Hazard density too high at y={}, x range {}..{}",
+                        seed,
+                        y,
+                        start_x,
+                        start_x + 15
+                    );
                     seed_failed = true;
                     break;
                 }
@@ -108,7 +136,9 @@ fn main() {
                 println!("Seed {}: Top boundary broken at x={}", seed, x);
                 seed_failed = true;
             }
-            if level[LEVEL_HEIGHT - 1][x] != Tile::Wall && level[LEVEL_HEIGHT - 1][x] != Tile::Hazard {
+            if level[LEVEL_HEIGHT - 1][x] != Tile::Wall
+                && level[LEVEL_HEIGHT - 1][x] != Tile::Hazard
+            {
                 println!("Seed {}: Bottom boundary broken at x={}", seed, x);
                 seed_failed = true;
             }
@@ -155,7 +185,11 @@ fn main() {
 
 /// A simple BFS to check reachability in the level.
 /// Accounts for horizontal movement, falling, and jumping.
-fn is_reachable(level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], start: (usize, usize), target: (usize, usize)) -> bool {
+fn is_reachable(
+    level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT],
+    start: (usize, usize),
+    target: (usize, usize),
+) -> bool {
     let mut visited = [[false; LEVEL_WIDTH]; LEVEL_HEIGHT];
     let mut queue = VecDeque::new();
 
@@ -171,9 +205,10 @@ fn is_reachable(level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], start: (usize, usiz
         let mut neighbors = Vec::new();
 
         let is_safe = |nx: usize, ny: usize| {
-            nx < LEVEL_WIDTH && ny < LEVEL_HEIGHT && 
-            level[ny][nx] != Tile::Wall && 
-            level[ny][nx] != Tile::Hazard
+            nx < LEVEL_WIDTH
+                && ny < LEVEL_HEIGHT
+                && level[ny][nx] != Tile::Wall
+                && level[ny][nx] != Tile::Hazard
         };
 
         let on_ground = cy + 1 < LEVEL_HEIGHT && level[cy + 1][cx] == Tile::Wall;
@@ -217,7 +252,7 @@ fn is_reachable(level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], start: (usize, usiz
                         4 => 12,
                         _ => 0,
                     };
-                    for dx in -(h_range as i32)..=(h_range as i32) {
+                    for dx in -h_range..=h_range {
                         let nx = cx as i32 + dx;
                         if nx >= 0 && nx < LEVEL_WIDTH as i32 {
                             let nx = nx as usize;
