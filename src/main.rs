@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, Tile, generate_level};
+use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, Tile, daily_seed, generate_level};
 
 /// Tracks currently held keys and keys newly pressed this frame.
 ///
@@ -120,11 +120,20 @@ struct Game {
     score: i32,
     /// Whether to use ASCII graphics (2-char wide) or older graphics (1-char wide).
     use_ascii: bool,
+    /// Endless mode: keep generating levels past max_level instead of winning.
+    endless: bool,
+    /// Level/seed the run started at (game-over restart returns here).
+    start_level: u32,
 }
 
 impl Game {
     /// Creates a new game instance, starting at the specified level.
+    #[cfg(test)]
     fn new(start_level: u32, config: Config, use_ascii: bool) -> Self {
+        Self::new_with_mode(start_level, config, use_ascii, false)
+    }
+
+    fn new_with_mode(start_level: u32, config: Config, use_ascii: bool, endless: bool) -> Self {
         let mut game = Game {
             level: [[Tile::Empty; LEVEL_WIDTH]; LEVEL_HEIGHT],
             player: Player {
@@ -152,6 +161,8 @@ impl Game {
             lives: 3,
             score: 0,
             use_ascii,
+            endless,
+            start_level,
         };
         game.init_level();
         game
@@ -171,7 +182,7 @@ impl Game {
         if self.lives <= 0 {
             self.lives = 3;
             self.score = 0;
-            self.current_level = 1;
+            self.current_level = self.start_level;
         }
         self.player.vx = 0.0;
         self.player.vy = 0.0;
@@ -208,7 +219,7 @@ impl Game {
 
         if self.level_complete {
             if restart_pressed {
-                if self.current_level < self.config.max_level {
+                if self.endless || self.current_level < self.config.max_level {
                     self.current_level += 1;
                     self.reset();
                 } else {
@@ -376,7 +387,7 @@ impl Game {
                     if self.player.has_trophy {
                         self.level_complete = true;
                         self.score += 1000;
-                        if self.current_level < self.config.max_level {
+                        if self.endless || self.current_level < self.config.max_level {
                             self.message =
                                 "Level Complete! +1000 points. Press ENTER for next level."
                                     .to_string();
@@ -587,7 +598,13 @@ fn draw_too_small(stdout: &mut io::Stdout, size: (u16, u16), use_ascii: bool) ->
 /// What the command line asked us to do.
 #[derive(Debug, PartialEq)]
 enum CliAction {
-    Run { level: Option<u32>, use_ascii: bool },
+    Run {
+        level: Option<u32>,
+        seed: Option<u32>,
+        daily: bool,
+        endless: bool,
+        use_ascii: bool,
+    },
     Help,
     Version,
 }
@@ -595,12 +612,17 @@ enum CliAction {
 const USAGE: &str = "Rusty Dave - a terminal platformer
 
 USAGE:
-    rustydave [LEVEL] [--ascii]
+    rustydave [LEVEL] [--ascii] [--endless]
+    rustydave --seed SEED [--endless]
+    rustydave --daily [--endless]
 
 ARGS:
     LEVEL       Start at this level (clamped to max_level in config.toml)
 
 OPTIONS:
+    --seed SEED Play the procedurally generated level for SEED (shareable)
+    --daily     Play today's daily level (same seed for everyone, UTC)
+    --endless   Keep generating levels past the campaign instead of winning
     --ascii     Use 2-character ASCII graphics (needs a 120-column terminal)
     -h, --help  Print this help and exit
     -V, --version
@@ -617,10 +639,26 @@ the trophy 500, and finishing a level 1000. Hazards cost a life.";
 
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut level: Option<u32> = None;
+    let mut seed: Option<u32> = None;
+    let mut daily = false;
+    let mut endless = false;
     let mut use_ascii = false;
-    for arg in args.iter().skip(1) {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--ascii" => use_ascii = true,
+            "--daily" => daily = true,
+            "--endless" => endless = true,
+            "--seed" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--seed needs a numeric value".to_string())?;
+                seed = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid seed '{value}'"))?,
+                );
+            }
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
             _ => match arg.parse::<u32>() {
@@ -634,15 +672,33 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             },
         }
     }
-    Ok(CliAction::Run { level, use_ascii })
+    if level.is_some() && (seed.is_some() || daily) {
+        return Err("LEVEL cannot be combined with --seed or --daily".to_string());
+    }
+    if seed.is_some() && daily {
+        return Err("--seed and --daily cannot be combined".to_string());
+    }
+    Ok(CliAction::Run {
+        level,
+        seed,
+        daily,
+        endless,
+        use_ascii,
+    })
 }
 
 /// Entry point for the Rusty Dave game.
 /// Sets up the terminal, runs the game loop, and cleans up on exit.
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let (requested_level, use_ascii) = match parse_args(&args) {
-        Ok(CliAction::Run { level, use_ascii }) => (level, use_ascii),
+    let (requested_level, seed, daily, endless, use_ascii) = match parse_args(&args) {
+        Ok(CliAction::Run {
+            level,
+            seed,
+            daily,
+            endless,
+            use_ascii,
+        }) => (level, seed, daily, endless, use_ascii),
         Ok(CliAction::Help) => {
             println!("{USAGE}");
             return Ok(());
@@ -663,15 +719,33 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
-    let start_level = requested_level
-        .unwrap_or(1)
-        .clamp(1, config.max_level.max(1));
+    let mut config = config;
+    let start_level = if daily {
+        let days = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() / 86_400)
+            .unwrap_or(0);
+        let seed = daily_seed(days);
+        if !endless {
+            config.max_level = seed;
+        }
+        seed
+    } else if let Some(seed) = seed {
+        if !endless {
+            config.max_level = seed.max(1);
+        }
+        seed.max(1)
+    } else {
+        requested_level
+            .unwrap_or(1)
+            .clamp(1, config.max_level.max(1))
+    };
 
     let mut stdout = io::stdout();
     let guard = TerminalGuard::setup(&mut stdout)?;
     let mut term_size = terminal::size().unwrap_or((0, 0));
 
-    let mut game = Game::new(start_level, config, use_ascii);
+    let mut game = Game::new_with_mode(start_level, config, use_ascii, endless);
     let mut last_tick = Instant::now();
     let release_events = supports_keyboard_enhancement().unwrap_or(false);
     let mut input = InputState::new(release_events);
@@ -770,7 +844,15 @@ mod tests {
 
     #[test]
     fn test_parse_args() {
-        let run = |level, use_ascii| Ok(CliAction::Run { level, use_ascii });
+        let run = |level, use_ascii| {
+            Ok(CliAction::Run {
+                level,
+                seed: None,
+                daily: false,
+                endless: false,
+                use_ascii,
+            })
+        };
         assert_eq!(parse_args(&["exe".to_string()]), run(None, false));
         assert_eq!(
             parse_args(&["exe".to_string(), "3".to_string()]),
@@ -793,6 +875,18 @@ mod tests {
             Ok(CliAction::Version)
         );
         assert!(parse_args(&["exe".to_string(), "--bogus".to_string()]).is_err());
+        assert_eq!(
+            parse_args(&["exe".to_string(), "--seed".to_string(), "42".to_string()]),
+            Ok(CliAction::Run {
+                level: None,
+                seed: Some(42),
+                daily: false,
+                endless: false,
+                use_ascii: false
+            })
+        );
+        assert!(parse_args(&["exe".to_string(), "--seed".to_string()]).is_err());
+        assert!(parse_args(&["exe".to_string(), "3".to_string(), "--daily".to_string()]).is_err());
         assert!(parse_args(&["exe".to_string(), "1".to_string(), "2".to_string()]).is_err());
     }
 
@@ -937,5 +1031,15 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn test_endless_mode_advances_past_max_level() {
+        let mut game = Game::new_with_mode(10, Config::default(), false, true);
+        game.level_complete = true;
+        let enter: HashSet<KeyCode> = [KeyCode::Enter].into_iter().collect();
+        game.update(0.01, &HashSet::new(), &enter);
+        assert_eq!(game.current_level, 11);
+        assert!(!game.won);
     }
 }
