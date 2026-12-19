@@ -1,10 +1,13 @@
 //! Shared library for Rusty Dave game logic.
 //! Contains level generation, tile definitions, and random number generation.
 
+// Grid coordinates are clearer as index loops in this codebase.
+#![allow(clippy::needless_range_loop)]
+
+use crossterm::event::KeyCode;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
-use serde::{Deserialize, Serialize};
-use crossterm::event::KeyCode;
 
 /// Width of the game level in tiles.
 pub const LEVEL_WIDTH: usize = 60;
@@ -58,7 +61,9 @@ pub struct Config {
     pub keys: KeysConfig,
 }
 
-fn default_max_level() -> u32 { 10 }
+fn default_max_level() -> u32 {
+    10
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -78,7 +83,12 @@ impl Default for Config {
             keys: KeysConfig {
                 left: vec!["Left".to_string(), "a".to_string(), "A".to_string()],
                 right: vec!["Right".to_string(), "d".to_string(), "D".to_string()],
-                jump: vec!["Up".to_string(), "w".to_string(), "W".to_string(), "Space".to_string()],
+                jump: vec![
+                    "Up".to_string(),
+                    "w".to_string(),
+                    "W".to_string(),
+                    "Space".to_string(),
+                ],
                 quit: vec!["Esc".to_string(), "q".to_string(), "Q".to_string()],
                 restart: vec!["Enter".to_string()],
             },
@@ -90,7 +100,9 @@ impl Config {
     /// Loads the configuration from `config.toml`, or returns defaults if loading fails.
     pub fn load() -> Self {
         fs::read_to_string("config.toml")
-            .and_then(|content| toml::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+            .and_then(|content| {
+                toml::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            })
             .unwrap_or_else(|_| Config::default())
     }
 
@@ -107,13 +119,15 @@ impl Config {
                 "Space" => code == KeyCode::Char(' '),
                 s if s.len() == 1 => {
                     let c = s.chars().next().unwrap();
-                    code == KeyCode::Char(c) || 
-                    code == KeyCode::Char(c.to_lowercase().next().unwrap()) || 
-                    code == KeyCode::Char(c.to_uppercase().next().unwrap())
-                },
+                    code == KeyCode::Char(c)
+                        || code == KeyCode::Char(c.to_lowercase().next().unwrap())
+                        || code == KeyCode::Char(c.to_uppercase().next().unwrap())
+                }
                 _ => false,
             };
-            if matches { return true; }
+            if matches {
+                return true;
+            }
         }
         false
     }
@@ -153,15 +167,17 @@ impl SimpleRng {
     }
 
     /// Generates the next random 32-bit unsigned integer.
-    pub fn next(&mut self) -> u32 {
+    pub fn next_u32(&mut self) -> u32 {
         self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1);
         (self.state >> 32) as u32
     }
 
     /// Generates a random 32-bit unsigned integer in the range [min, max).
     pub fn range(&mut self, min: u32, max: u32) -> u32 {
-        if min >= max { return min; }
-        min + (self.next() % (max - min))
+        if min >= max {
+            return min;
+        }
+        min + (self.next_u32() % (max - min))
     }
 }
 
@@ -176,7 +192,7 @@ impl SimpleRng {
 /// * The starting (x, y) coordinates for the player.
 pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (f32, f32)) {
     let mut level = [[Tile::Empty; LEVEL_WIDTH]; LEVEL_HEIGHT];
-    
+
     // Boundaries
     for x in 0..LEVEL_WIDTH {
         level[0][x] = Tile::Wall;
@@ -188,12 +204,14 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
     }
 
     let mut rng = SimpleRng::new(level_num);
-    
+
     let player_x = 2.0;
     let player_y = 17.99; // Start on top of the base platform
 
     // Base platform for player
-    for x in 1..10 { level[18][x] = Tile::Wall; }
+    for x in 1..10 {
+        level[18][x] = Tile::Wall;
+    }
 
     let heights = [16, 12, 8, 4];
     let mut w1 = 0;
@@ -202,24 +220,32 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
     let mut w3 = 0;
     let mut w4 = 0;
 
-    if level_num % 2 != 0 {
+    if !level_num.is_multiple_of(2) {
         // Archetype 1: Zig-zag (Classic)
         // H16: Left to Rightish
         w1_start = 15;
         w1 = rng.range(35, 55) as usize;
-        for x in w1_start..w1 { level[16][x] = Tile::Wall; }
+        for x in w1_start..w1 {
+            level[16][x] = Tile::Wall;
+        }
 
         // H12: Right to Leftish
         w2 = rng.range(25, 45) as usize;
-        for x in w2..59 { level[12][x] = Tile::Wall; }
+        for x in w2..59 {
+            level[12][x] = Tile::Wall;
+        }
 
         // H8: Left to Rightish
         w3 = rng.range(35, 55) as usize;
-        for x in 1..w3 { level[8][x] = Tile::Wall; }
+        for x in 1..w3 {
+            level[8][x] = Tile::Wall;
+        }
 
         // H4: Right to Leftish
         w4 = rng.range(25, 45) as usize;
-        for x in w4..59 { level[4][x] = Tile::Wall; }
+        for x in w4..59 {
+            level[4][x] = Tile::Wall;
+        }
     } else {
         // Archetype 2: Floating Islands
         for &h in &heights {
@@ -231,17 +257,34 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
                     level[h][x] = Tile::Wall;
                 }
                 // Record some values for Trophy/Exit logic below if needed
-                if h == 16 && i == 0 { w1 = start + len; w1_start = start; }
-                if h == 12 && i == 0 { w2 = start; }
-                if h == 8 && i == 0 { w3 = start + len; }
-                if h == 4 && i == 0 { w4 = start; }
+                if h == 16 && i == 0 {
+                    w1 = start + len;
+                    w1_start = start;
+                }
+                if h == 12 && i == 0 {
+                    w2 = start;
+                }
+                if h == 8 && i == 0 {
+                    w3 = start + len;
+                }
+                if h == 4 && i == 0 {
+                    w4 = start;
+                }
             }
         }
         // Ensure some reasonable values for subsequent logic
-        if w1 == 0 { w1 = 40; }
-        if w2 == 0 { w2 = 20; }
-        if w3 == 0 { w3 = 40; }
-        if w4 == 0 { w4 = 20; }
+        if w1 == 0 {
+            w1 = 40;
+        }
+        if w2 == 0 {
+            w2 = 20;
+        }
+        if w3 == 0 {
+            w3 = 40;
+        }
+        if w4 == 0 {
+            w4 = 20;
+        }
     }
 
     // Trophy: on the top platform
@@ -274,8 +317,8 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
     for _ in 0..8 {
         let h = heights[rng.range(0, heights.len() as u32) as usize];
         let dx = rng.range(2, 58) as usize;
-        if level[h][dx] == Tile::Wall && level[h-1][dx] == Tile::Empty {
-            level[h-1][dx] = Tile::Diamond;
+        if level[h][dx] == Tile::Wall && level[h - 1][dx] == Tile::Empty {
+            level[h - 1][dx] = Tile::Diamond;
         }
     }
 
@@ -308,7 +351,10 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
                     let mut count = 0;
                     for i in 0..15 {
                         let check_x = window_start + i;
-                        if check_x < LEVEL_WIDTH && ((check_x >= x && check_x < x + actual_size) || level[LEVEL_HEIGHT - 1][check_x] == Tile::Hazard) {
+                        if check_x < LEVEL_WIDTH
+                            && ((check_x >= x && check_x < x + actual_size)
+                                || level[LEVEL_HEIGHT - 1][check_x] == Tile::Hazard)
+                        {
                             count += 1;
                         }
                     }
@@ -345,11 +391,11 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
             };
 
             let check_valid = |cx: usize| {
-                cx >= 5 && cx < 55 && 
-                !is_critical(cx) && 
-                level[h][cx] == Tile::Wall && 
-                level[h][cx-1] == Tile::Wall && 
-                level[h][cx+1] == Tile::Wall
+                (5..55).contains(&cx)
+                    && !is_critical(cx)
+                    && level[h][cx] == Tile::Wall
+                    && level[h][cx - 1] == Tile::Wall
+                    && level[h][cx + 1] == Tile::Wall
             };
 
             if !check_valid(x) || (x as i32) - last_hazard_end < 4 {
@@ -373,7 +419,10 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
                         let mut count = 0;
                         for i in 0..15 {
                             let check_x = window_start + i;
-                            if check_x < LEVEL_WIDTH && ((check_x >= x && check_x < x + actual_size) || level[h-1][check_x] == Tile::Hazard) {
+                            if check_x < LEVEL_WIDTH
+                                && ((check_x >= x && check_x < x + actual_size)
+                                    || level[h - 1][check_x] == Tile::Hazard)
+                            {
                                 count += 1;
                             }
                         }
@@ -385,7 +434,7 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
 
                     if !violation {
                         for k in 0..actual_size {
-                            level[h-1][x + k] = Tile::Hazard;
+                            level[h - 1][x + k] = Tile::Hazard;
                         }
                         last_hazard_end = (x + actual_size - 1) as i32;
                     }
@@ -393,6 +442,6 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
             }
         }
     }
-    
+
     (level, (player_x, player_y))
 }

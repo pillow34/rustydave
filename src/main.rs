@@ -1,16 +1,21 @@
+use crossterm::{
+    cursor,
+    event::{
+        self, Event, KeyCode, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
+    execute, queue,
+    style::{Color, Print, ResetColor, SetForegroundColor},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
+};
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
-use std::collections::HashSet;
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyboardEnhancementFlags, PushKeyboardEnhancementFlags, PopKeyboardEnhancementFlags},
-    execute, queue,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, Clear, ClearType},
-    cursor,
-    style::{Color, Print, SetForegroundColor, ResetColor},
-};
 
-use rustydave::{Tile, LEVEL_WIDTH, LEVEL_HEIGHT, generate_level, Config};
-
+use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, Tile, generate_level};
 
 /// Represents the player character, Dave.
 struct Player {
@@ -84,7 +89,10 @@ impl Game {
             is_dead: false,
             level_complete: false,
             current_level: start_level,
-            message: format!("Level {}: Find the Trophy (*) and then reach the Exit (E)!", start_level),
+            message: format!(
+                "Level {}: Find the Trophy (*) and then reach the Exit (E)!",
+                start_level
+            ),
             death_timer: 0.0,
             start_timer: 0.5,
             config,
@@ -124,13 +132,18 @@ impl Game {
         self.death_timer = 0.0;
         self.start_timer = 0.5;
         self.init_level();
-        self.message = format!("Level {}: Find the Trophy (*) and then reach the Exit (E)!", self.current_level);
+        self.message = format!(
+            "Level {}: Find the Trophy (*) and then reach the Exit (E)!",
+            self.current_level
+        );
     }
 
     /// Updates the game state based on elapsed time (`dt`) and keyboard input.
     /// Handles physics, movement, collisions, and interactions.
     fn update(&mut self, dt: f32, keys: &HashSet<KeyCode>) {
-        let restart_pressed = keys.iter().any(|&k| self.config.key_matches(k, &self.config.keys.restart));
+        let restart_pressed = keys
+            .iter()
+            .any(|&k| self.config.key_matches(k, &self.config.keys.restart));
 
         if self.is_dead {
             self.death_timer -= dt;
@@ -163,9 +176,15 @@ impl Game {
         self.player.jump_buffer_timer -= dt;
 
         // Key states from config
-        let left_pressed = keys.iter().any(|&k| self.config.key_matches(k, &self.config.keys.left));
-        let right_pressed = keys.iter().any(|&k| self.config.key_matches(k, &self.config.keys.right));
-        let jump_pressed = keys.iter().any(|&k| self.config.key_matches(k, &self.config.keys.jump));
+        let left_pressed = keys
+            .iter()
+            .any(|&k| self.config.key_matches(k, &self.config.keys.left));
+        let right_pressed = keys
+            .iter()
+            .any(|&k| self.config.key_matches(k, &self.config.keys.right));
+        let jump_pressed = keys
+            .iter()
+            .any(|&k| self.config.key_matches(k, &self.config.keys.jump));
 
         // Horizontal movement
         let mut target_vx = 0.0;
@@ -178,17 +197,25 @@ impl Game {
             target_vx += self.config.physics.target_vx;
             moving = true;
         }
-        
+
         // Acceleration/Friction
         if moving {
-            let accel = if self.player.on_ground { self.config.physics.accel_ground } else { self.config.physics.accel_air };
+            let accel = if self.player.on_ground {
+                self.config.physics.accel_ground
+            } else {
+                self.config.physics.accel_air
+            };
             if self.player.vx < target_vx {
                 self.player.vx = (self.player.vx + accel * dt).min(target_vx);
             } else if self.player.vx > target_vx {
                 self.player.vx = (self.player.vx - accel * dt).max(target_vx);
             }
         } else {
-            let friction = if self.player.on_ground { self.config.physics.friction } else { self.config.physics.friction * 0.5 };
+            let friction = if self.player.on_ground {
+                self.config.physics.friction
+            } else {
+                self.config.physics.friction * 0.5
+            };
             if self.player.vx > 0.0 {
                 self.player.vx = (self.player.vx - friction * dt).max(0.0);
             } else if self.player.vx < 0.0 {
@@ -223,9 +250,9 @@ impl Game {
             if self.player.vy > 0.0 {
                 self.player.on_ground = true;
                 self.player.coyote_timer = self.config.physics.coyote_time;
-                self.player.y = next_y.floor() as f32 - 0.01;
+                self.player.y = next_y.floor() - 0.01;
             } else {
-                self.player.y = next_y.floor() as f32 + 1.0;
+                self.player.y = next_y.floor() + 1.0;
             }
             self.player.vy = 0.0;
         } else {
@@ -244,9 +271,9 @@ impl Game {
         if self.is_colliding(next_x, self.player.y) {
             self.player.vx = 0.0;
             if next_x > self.player.x {
-                self.player.x = next_x.floor() as f32 - 0.01;
+                self.player.x = next_x.floor() - 0.01;
             } else {
-                self.player.x = next_x.floor() as f32 + 1.0;
+                self.player.x = next_x.floor() + 1.0;
             }
         } else {
             self.player.x = next_x;
@@ -255,14 +282,15 @@ impl Game {
         // Interaction
         let tx = self.player.x.floor() as usize;
         let ty = self.player.y.floor() as usize;
-        
+
         if tx < LEVEL_WIDTH && ty < LEVEL_HEIGHT {
             match self.level[ty][tx] {
                 Tile::Trophy => {
                     self.player.has_trophy = true;
                     self.level[ty][tx] = Tile::Empty;
                     self.score += 500;
-                    self.message = "Got the Trophy! +500 points. Now reach the Exit (E)!".to_string();
+                    self.message =
+                        "Got the Trophy! +500 points. Now reach the Exit (E)!".to_string();
                 }
                 Tile::Diamond => {
                     self.score += 100;
@@ -274,9 +302,12 @@ impl Game {
                         self.level_complete = true;
                         self.score += 1000;
                         if self.current_level < self.config.max_level {
-                            self.message = "Level Complete! +1000 points. Press ENTER for next level.".to_string();
+                            self.message =
+                                "Level Complete! +1000 points. Press ENTER for next level."
+                                    .to_string();
                         } else {
-                            self.message = "All Levels Complete! +1000 points. Press ENTER to win!".to_string();
+                            self.message = "All Levels Complete! +1000 points. Press ENTER to win!"
+                                .to_string();
                         }
                     } else {
                         self.message = "You need the Trophy (*) first!".to_string();
@@ -287,9 +318,14 @@ impl Game {
                     self.death_timer = 0.5;
                     self.lives -= 1;
                     if self.lives > 0 {
-                        self.message = format!("Ouch! You hit a hazard! Lives left: {}. Press ENTER to restart.", self.lives);
+                        self.message = format!(
+                            "Ouch! You hit a hazard! Lives left: {}. Press ENTER to restart.",
+                            self.lives
+                        );
                     } else {
-                        self.message = "GAME OVER! You ran out of lives. Press ENTER to restart game.".to_string();
+                        self.message =
+                            "GAME OVER! You ran out of lives. Press ENTER to restart game."
+                                .to_string();
                     }
                 }
                 _ => {}
@@ -310,11 +346,19 @@ impl Game {
     /// Renders the current game state to the terminal.
     fn draw(&self, stdout: &mut io::Stdout) -> io::Result<()> {
         queue!(stdout, cursor::MoveTo(0, 0))?;
-        
-        queue!(stdout, SetForegroundColor(Color::Magenta), Print(format!("--- RUSTY DAVE - Level {} ---\r\n", self.current_level)), ResetColor)?;
-        
+
+        queue!(
+            stdout,
+            SetForegroundColor(Color::Magenta),
+            Print(format!(
+                "--- RUSTY DAVE - Level {} ---\r\n",
+                self.current_level
+            )),
+            ResetColor
+        )?;
+
         let mut buffer = String::with_capacity(LEVEL_WIDTH * LEVEL_HEIGHT * 10);
-        
+
         for y in 0..LEVEL_HEIGHT {
             for x in 0..LEVEL_WIDTH {
                 if x == self.player.x.floor() as usize && y == self.player.y.floor() as usize {
@@ -334,17 +378,37 @@ impl Game {
                 } else {
                     match self.level[y][x] {
                         Tile::Empty => buffer.push_str(if self.use_ascii { "  " } else { " " }),
-                        Tile::Wall => buffer.push_str(if self.use_ascii { "\x1b[34m██\x1b[0m" } else { "\x1b[34m#\x1b[0m" }),
-                        Tile::Trophy => buffer.push_str(if self.use_ascii { "\x1b[33m★ \x1b[0m" } else { "\x1b[33m*\x1b[0m" }),
-                        Tile::Exit => buffer.push_str(if self.use_ascii { "\x1b[32m][\x1b[0m" } else { "\x1b[32mE\x1b[0m" }),
-                        Tile::Hazard => buffer.push_str(if self.use_ascii { "\x1b[31m▲▲\x1b[0m" } else { "\x1b[31m^\x1b[0m" }),
-                        Tile::Diamond => buffer.push_str(if self.use_ascii { "\x1b[35m♦ \x1b[0m" } else { "\x1b[35m+\x1b[0m" }),
+                        Tile::Wall => buffer.push_str(if self.use_ascii {
+                            "\x1b[34m██\x1b[0m"
+                        } else {
+                            "\x1b[34m#\x1b[0m"
+                        }),
+                        Tile::Trophy => buffer.push_str(if self.use_ascii {
+                            "\x1b[33m★ \x1b[0m"
+                        } else {
+                            "\x1b[33m*\x1b[0m"
+                        }),
+                        Tile::Exit => buffer.push_str(if self.use_ascii {
+                            "\x1b[32m][\x1b[0m"
+                        } else {
+                            "\x1b[32mE\x1b[0m"
+                        }),
+                        Tile::Hazard => buffer.push_str(if self.use_ascii {
+                            "\x1b[31m▲▲\x1b[0m"
+                        } else {
+                            "\x1b[31m^\x1b[0m"
+                        }),
+                        Tile::Diamond => buffer.push_str(if self.use_ascii {
+                            "\x1b[35m♦ \x1b[0m"
+                        } else {
+                            "\x1b[35m+\x1b[0m"
+                        }),
                     }
                 }
             }
             buffer.push_str("\r\n");
         }
-        
+
         queue!(
             stdout,
             Print(buffer),
@@ -364,13 +428,16 @@ impl Game {
             ResetColor,
             cursor::MoveTo(0, (LEVEL_HEIGHT + 2) as u16),
             Clear(ClearType::CurrentLine),
-            Print(format!("Score: {:06} | Lives: {} | Trophy: {} | Pos: ({:.1}, {:.1})", 
+            Print(format!(
+                "Score: {:06} | Lives: {} | Trophy: {} | Pos: ({:.1}, {:.1})",
                 self.score,
                 self.lives,
                 if self.player.has_trophy { "YES" } else { "NO" },
-                self.player.x, self.player.y))
+                self.player.x,
+                self.player.y
+            ))
         )?;
-        
+
         stdout.flush()?;
         Ok(())
     }
@@ -395,15 +462,18 @@ fn main() -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(
-        stdout, 
-        EnterAlternateScreen, 
-        cursor::Hide, 
+        stdout,
+        EnterAlternateScreen,
+        cursor::Hide,
         Clear(ClearType::All),
     )?;
 
     // Try to enable keyboard enhancement for better input handling (e.g. in Windows Terminal or modern Unix terminals)
     // We ignore the error if it's not supported (e.g. in legacy Windows Console)
-    let _ = execute!(stdout, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES));
+    let _ = execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+    );
 
     let config = Config::load();
     let args: Vec<String> = std::env::args().collect();
@@ -428,8 +498,11 @@ fn main() -> io::Result<()> {
                         keys.remove(&key_event.code);
                     }
                 }
-                
-                if game.config.key_matches(key_event.code, &game.config.keys.quit) {
+
+                if game
+                    .config
+                    .key_matches(key_event.code, &game.config.keys.quit)
+                {
                     game.running = false;
                 }
             }
@@ -437,7 +510,7 @@ fn main() -> io::Result<()> {
 
         game.update(dt, &keys);
         game.draw(&mut stdout)?;
-        
+
         let elapsed = now.elapsed();
         if elapsed < Duration::from_millis(16) {
             std::thread::sleep(Duration::from_millis(16) - elapsed);
@@ -479,12 +552,30 @@ mod tests {
     #[test]
     fn test_parse_args() {
         let max = 10;
-        assert_eq!(parse_args(&vec!["exe".to_string()], max), (1, false));
-        assert_eq!(parse_args(&vec!["exe".to_string(), "3".to_string()], max), (3, false));
-        assert_eq!(parse_args(&vec!["exe".to_string(), "0".to_string()], max), (1, false));
-        assert_eq!(parse_args(&vec!["exe".to_string(), "20".to_string()], max), (max, false));
-        assert_eq!(parse_args(&vec!["exe".to_string(), "--ascii".to_string()], max), (1, true));
-        assert_eq!(parse_args(&vec!["exe".to_string(), "5".to_string(), "--ascii".to_string()], max), (5, true));
+        assert_eq!(parse_args(&["exe".to_string()], max), (1, false));
+        assert_eq!(
+            parse_args(&["exe".to_string(), "3".to_string()], max),
+            (3, false)
+        );
+        assert_eq!(
+            parse_args(&["exe".to_string(), "0".to_string()], max),
+            (1, false)
+        );
+        assert_eq!(
+            parse_args(&["exe".to_string(), "20".to_string()], max),
+            (max, false)
+        );
+        assert_eq!(
+            parse_args(&["exe".to_string(), "--ascii".to_string()], max),
+            (1, true)
+        );
+        assert_eq!(
+            parse_args(
+                &["exe".to_string(), "5".to_string(), "--ascii".to_string()],
+                max
+            ),
+            (5, true)
+        );
     }
 
     #[test]
@@ -511,11 +602,11 @@ mod tests {
         game.level[10][10] = Tile::Diamond;
         game.player.x = 10.0;
         game.player.y = 10.0;
-        
+
         // Mock a small update to trigger interaction
         let keys = HashSet::new();
         game.update(0.01, &keys);
-        
+
         assert_eq!(game.score, 100);
         assert_eq!(game.level[10][10], Tile::Empty);
     }
@@ -528,12 +619,11 @@ mod tests {
         game.level[10][10] = Tile::Hazard;
         game.player.x = 10.0;
         game.player.y = 10.0;
-        
+
         let keys = HashSet::new();
         game.update(0.01, &keys);
-        
+
         assert_eq!(game.lives, 2);
         assert!(game.is_dead);
     }
 }
-
