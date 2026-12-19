@@ -346,8 +346,10 @@ impl Game {
                     self.player.has_trophy = true;
                     self.level[ty][tx] = Tile::Empty;
                     self.score += 500;
-                    self.message =
-                        "Got the Trophy! +500 points. Now reach the Exit (E)!".to_string();
+                    self.message = format!(
+                        "Got the Trophy! +500 points. Now reach the Exit ({})!",
+                        if self.use_ascii { "][" } else { "E" }
+                    );
                 }
                 Tile::Diamond => {
                     self.score += 100;
@@ -367,7 +369,10 @@ impl Game {
                                 .to_string();
                         }
                     } else {
-                        self.message = "You need the Trophy (*) first!".to_string();
+                        self.message = format!(
+                            "You need the Trophy ({}) first!",
+                            if self.use_ascii { "★" } else { "*" }
+                        );
                     }
                 }
                 Tile::Hazard => {
@@ -563,22 +568,78 @@ fn draw_too_small(stdout: &mut io::Stdout, size: (u16, u16), use_ascii: bool) ->
     stdout.flush()
 }
 
-fn parse_args(args: &[String], max_level: u32) -> (u32, bool) {
-    let mut start_level = 1;
+/// What the command line asked us to do.
+#[derive(Debug, PartialEq)]
+enum CliAction {
+    Run { level: Option<u32>, use_ascii: bool },
+    Help,
+    Version,
+}
+
+const USAGE: &str = "Rusty Dave - a terminal platformer
+
+USAGE:
+    rustydave [LEVEL] [--ascii]
+
+ARGS:
+    LEVEL       Start at this level (clamped to max_level in config.toml)
+
+OPTIONS:
+    --ascii     Use 2-character ASCII graphics (needs a 120-column terminal)
+    -h, --help  Print this help and exit
+    -V, --version
+                Print version and exit
+
+CONTROLS (default, rebindable in config.toml):
+    Left/Right or A/D   Move
+    Up, W or Space      Jump
+    Enter               Restart / next level
+    Esc or Q            Quit
+
+Collect the trophy, then reach the exit. Diamonds are worth 100 points,
+the trophy 500, and finishing a level 1000. Hazards cost a life.";
+
+fn parse_args(args: &[String]) -> Result<CliAction, String> {
+    let mut level: Option<u32> = None;
     let mut use_ascii = false;
     for arg in args.iter().skip(1) {
-        if arg == "--ascii" {
-            use_ascii = true;
-        } else if let Ok(level) = arg.parse::<u32>() {
-            start_level = level.clamp(1, max_level.max(1));
+        match arg.as_str() {
+            "--ascii" => use_ascii = true,
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            _ => match arg.parse::<u32>() {
+                Ok(parsed) => {
+                    if level.is_some() {
+                        return Err(format!("unexpected extra argument '{arg}'"));
+                    }
+                    level = Some(parsed);
+                }
+                Err(_) => return Err(format!("unknown argument '{arg}'")),
+            },
         }
     }
-    (start_level, use_ascii)
+    Ok(CliAction::Run { level, use_ascii })
 }
 
 /// Entry point for the Rusty Dave game.
 /// Sets up the terminal, runs the game loop, and cleans up on exit.
 fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let (requested_level, use_ascii) = match parse_args(&args) {
+        Ok(CliAction::Run { level, use_ascii }) => (level, use_ascii),
+        Ok(CliAction::Help) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Ok(CliAction::Version) => {
+            println!("rustydave {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Err(message) => {
+            eprintln!("Error: {message}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
     let config = match Config::load() {
         Ok(config) => config,
         Err(message) => {
@@ -586,8 +647,9 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
-    let args: Vec<String> = std::env::args().collect();
-    let (start_level, use_ascii) = parse_args(&args, config.max_level);
+    let start_level = requested_level
+        .unwrap_or(1)
+        .clamp(1, config.max_level.max(1));
 
     let mut stdout = io::stdout();
     let guard = TerminalGuard::setup(&mut stdout)?;
@@ -655,9 +717,17 @@ fn main() -> io::Result<()> {
     drop(guard);
 
     if game.won {
-        println!("CONGRATULATIONS! You escaped with the trophy!");
+        println!(
+            "CONGRATULATIONS! You escaped with the trophy! Final score: {}",
+            game.score
+        );
+    } else if game.lives <= 0 {
+        println!("GAME OVER! Final score: {}", game.score);
     } else {
-        println!("GAME OVER: {}", game.message);
+        println!(
+            "Thanks for playing! Score: {} (reached level {})",
+            game.score, game.current_level
+        );
     }
 
     Ok(())
@@ -684,36 +754,30 @@ mod tests {
 
     #[test]
     fn test_parse_args() {
-        let max = 10;
-        assert_eq!(parse_args(&["exe".to_string()], max), (1, false));
+        let run = |level, use_ascii| Ok(CliAction::Run { level, use_ascii });
+        assert_eq!(parse_args(&["exe".to_string()]), run(None, false));
         assert_eq!(
-            parse_args(&["exe".to_string(), "3".to_string()], max),
-            (3, false)
+            parse_args(&["exe".to_string(), "3".to_string()]),
+            run(Some(3), false)
         );
         assert_eq!(
-            parse_args(&["exe".to_string(), "0".to_string()], max),
-            (1, false)
+            parse_args(&["exe".to_string(), "--ascii".to_string()]),
+            run(None, true)
         );
         assert_eq!(
-            parse_args(&["exe".to_string(), "20".to_string()], max),
-            (max, false)
-        );
-        // A zero max_level (rejected by config validation) must not panic.
-        assert_eq!(
-            parse_args(&["exe".to_string(), "5".to_string()], 0),
-            (1, false)
+            parse_args(&["exe".to_string(), "5".to_string(), "--ascii".to_string()]),
+            run(Some(5), true)
         );
         assert_eq!(
-            parse_args(&["exe".to_string(), "--ascii".to_string()], max),
-            (1, true)
+            parse_args(&["exe".to_string(), "--help".to_string()]),
+            Ok(CliAction::Help)
         );
         assert_eq!(
-            parse_args(
-                &["exe".to_string(), "5".to_string(), "--ascii".to_string()],
-                max
-            ),
-            (5, true)
+            parse_args(&["exe".to_string(), "-V".to_string()]),
+            Ok(CliAction::Version)
         );
+        assert!(parse_args(&["exe".to_string(), "--bogus".to_string()]).is_err());
+        assert!(parse_args(&["exe".to_string(), "1".to_string(), "2".to_string()]).is_err());
     }
 
     #[test]
