@@ -63,7 +63,7 @@ The game supports two graphics modes:
 
 ## Configuration (config.toml)
 
-You can customize the game by editing `config.toml`. If the file is missing, the game will use default values.
+You can customize the game by editing `config.toml` in the directory you launch the game from. If the file is missing, the game uses default values. Partial configs are fine — omitted fields keep their defaults — and invalid values are reported with an error instead of being silently ignored.
 
 ```toml
 max_level = 10

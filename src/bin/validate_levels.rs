@@ -5,7 +5,13 @@ use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, Tile, generate_level};
 use std::collections::VecDeque;
 
 fn main() {
-    let config = Config::load();
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            std::process::exit(2);
+        }
+    };
     let mut failures = 0;
     let total_levels = config.max_level;
     for seed in 1..=total_levels {
