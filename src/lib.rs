@@ -573,6 +573,102 @@ mod config_tests {
     }
 }
 
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    fn count(level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], tile: Tile) -> usize {
+        level.iter().flatten().filter(|&&t| t == tile).count()
+    }
+
+    #[test]
+    fn generation_is_deterministic() {
+        for seed in [1, 2, 3, 42, 1000] {
+            let (a, spawn_a) = generate_level(seed);
+            let (b, spawn_b) = generate_level(seed);
+            assert_eq!(a, b, "seed {seed} generated different levels");
+            assert_eq!(spawn_a, spawn_b);
+        }
+    }
+
+    #[test]
+    fn different_seeds_generate_different_levels() {
+        let (a, _) = generate_level(1);
+        let (b, _) = generate_level(2);
+        let (c, _) = generate_level(3);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn generation_invariants_hold_for_many_seeds() {
+        for seed in 1..=1000u32 {
+            let (level, (px, py)) = generate_level(seed);
+
+            // Borders are solid (floor may contain hazards).
+            for x in 0..LEVEL_WIDTH {
+                assert_eq!(level[0][x], Tile::Wall, "seed {seed} top border");
+                assert!(
+                    matches!(level[LEVEL_HEIGHT - 1][x], Tile::Wall | Tile::Hazard),
+                    "seed {seed} bottom border"
+                );
+            }
+            for y in 0..LEVEL_HEIGHT {
+                assert_eq!(level[y][0], Tile::Wall, "seed {seed} left border");
+                assert_eq!(
+                    level[y][LEVEL_WIDTH - 1],
+                    Tile::Wall,
+                    "seed {seed} right border"
+                );
+            }
+
+            // Exactly one trophy and one exit, each supported by a platform.
+            assert_eq!(count(&level, Tile::Trophy), 1, "seed {seed} trophy count");
+            assert_eq!(count(&level, Tile::Exit), 1, "seed {seed} exit count");
+            for y in 0..LEVEL_HEIGHT {
+                for x in 0..LEVEL_WIDTH {
+                    if matches!(level[y][x], Tile::Trophy | Tile::Exit) {
+                        assert_eq!(
+                            level[y + 1][x],
+                            Tile::Wall,
+                            "seed {seed} unsupported {:?} at ({x}, {y})",
+                            level[y][x]
+                        );
+                    }
+                }
+            }
+
+            // Spawn is safe and supported.
+            let (sx, sy) = (px.floor() as usize, py.floor() as usize);
+            assert!(
+                matches!(level[sy][sx], Tile::Empty),
+                "seed {seed} spawn tile {:?}",
+                level[sy][sx]
+            );
+            assert_eq!(level[sy + 1][sx], Tile::Wall, "seed {seed} spawn support");
+
+            // Hazard runs are at most 2 wide on any row.
+            for y in 0..LEVEL_HEIGHT {
+                let mut run = 0;
+                for x in 0..LEVEL_WIDTH {
+                    if level[y][x] == Tile::Hazard {
+                        run += 1;
+                        assert!(run <= 2, "seed {seed} hazard run of {run} at y={y}");
+                    } else {
+                        run = 0;
+                    }
+                }
+            }
+
+            // At most 8 diamonds are attempted.
+            assert!(
+                count(&level, Tile::Diamond) <= 8,
+                "seed {seed} diamond count"
+            );
+        }
+    }
+}
+
 /// Result of physics-based level validation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationReport {
