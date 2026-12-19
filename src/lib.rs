@@ -274,6 +274,28 @@ impl SimpleRng {
     }
 }
 
+/// Difficulty parameters for a level: hazards get denser and more
+/// diamonds are on offer as levels progress, capped so late levels
+/// stay fair. Levels beyond the campaign use the cap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Difficulty {
+    /// Percent chance per eligible floor column of a floor hazard.
+    pub floor_hazard_chance: u32,
+    /// Percent chance per eligible platform column of a platform hazard.
+    pub platform_hazard_chance: u32,
+    /// Number of diamonds the generator guarantees to place.
+    pub diamond_target: usize,
+}
+
+pub fn difficulty_for_level(level_num: u32) -> Difficulty {
+    let step = level_num.saturating_sub(1).min(9);
+    Difficulty {
+        floor_hazard_chance: 10 + step * 3,
+        platform_hazard_chance: 8 + step * 2,
+        diamond_target: 3 + (step as usize).min(5),
+    }
+}
+
 /// Generates a level grid and starting player position based on the level number.
 ///
 /// # Arguments
@@ -406,17 +428,9 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
         (ex, 15)
     };
 
-    // Diamonds placement
-    for _ in 0..8 {
-        let h = heights[rng.range(0, heights.len() as u32) as usize];
-        let dx = rng.range(2, 58) as usize;
-        if level[h][dx] == Tile::Wall && level[h - 1][dx] == Tile::Empty {
-            level[h - 1][dx] = Tile::Diamond;
-        }
-    }
-
     // Hazards on floor
-    let floor_chance = if level_num == 1 { 10 } else { 30 };
+    let difficulty = difficulty_for_level(level_num);
+    let floor_chance = difficulty.floor_hazard_chance;
     let mut last_floor_hazard_end: i32 = -10;
     for x in 15..50usize {
         // Keep some columns safe on the floor to allow traversal/recovery
@@ -495,7 +509,7 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
                 continue;
             }
 
-            if rng.range(0, 100) < 15 {
+            if rng.range(0, 100) < difficulty.platform_hazard_chance {
                 let size = if rng.range(0, 2) == 0 { 1 } else { 2 };
                 let mut actual_size: usize = 0;
                 for k in 0..size {
@@ -536,6 +550,26 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
         }
     }
 
+    // Diamonds: placed last (so hazards cannot overwrite them) on random
+    // empty cells above platforms, guaranteeing the difficulty target
+    // whenever enough candidate cells exist.
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    for &h in &heights {
+        for x in 2..LEVEL_WIDTH - 2 {
+            if level[h][x] == Tile::Wall && level[h - 1][x] == Tile::Empty {
+                candidates.push((x, h - 1));
+            }
+        }
+    }
+    // Fisher-Yates shuffle with the level RNG for determinism.
+    for i in (1..candidates.len()).rev() {
+        let j = rng.range(0, (i + 1) as u32) as usize;
+        candidates.swap(i, j);
+    }
+    for &(x, y) in candidates.iter().take(difficulty.diamond_target) {
+        level[y][x] = Tile::Diamond;
+    }
+
     (level, (player_x, player_y))
 }
 
@@ -570,6 +604,156 @@ mod config_tests {
         assert!(Config::from_toml_str("[keys]\nleft = [\"Banana\"]").is_err());
         assert!(Config::from_toml_str("[keys]\nquit = []").is_err());
         assert!(Config::from_toml_str("this is not toml = =").is_err());
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    fn count(level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], tile: Tile) -> usize {
+        level.iter().flatten().filter(|&&t| t == tile).count()
+    }
+
+    #[test]
+    fn generation_is_deterministic() {
+        for seed in [1, 2, 3, 42, 1000] {
+            let (a, spawn_a) = generate_level(seed);
+            let (b, spawn_b) = generate_level(seed);
+            assert_eq!(a, b, "seed {seed} generated different levels");
+            assert_eq!(spawn_a, spawn_b);
+        }
+    }
+
+    #[test]
+    fn different_seeds_generate_different_levels() {
+        let (a, _) = generate_level(1);
+        let (b, _) = generate_level(2);
+        let (c, _) = generate_level(3);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn generation_invariants_hold_for_many_seeds() {
+        for seed in 1..=1000u32 {
+            let (level, (px, py)) = generate_level(seed);
+
+            // Borders are solid (floor may contain hazards).
+            for x in 0..LEVEL_WIDTH {
+                assert_eq!(level[0][x], Tile::Wall, "seed {seed} top border");
+                assert!(
+                    matches!(level[LEVEL_HEIGHT - 1][x], Tile::Wall | Tile::Hazard),
+                    "seed {seed} bottom border"
+                );
+            }
+            for y in 0..LEVEL_HEIGHT {
+                assert_eq!(level[y][0], Tile::Wall, "seed {seed} left border");
+                assert_eq!(
+                    level[y][LEVEL_WIDTH - 1],
+                    Tile::Wall,
+                    "seed {seed} right border"
+                );
+            }
+
+            // Exactly one trophy and one exit, each supported by a platform.
+            assert_eq!(count(&level, Tile::Trophy), 1, "seed {seed} trophy count");
+            assert_eq!(count(&level, Tile::Exit), 1, "seed {seed} exit count");
+            for y in 0..LEVEL_HEIGHT {
+                for x in 0..LEVEL_WIDTH {
+                    if matches!(level[y][x], Tile::Trophy | Tile::Exit) {
+                        assert_eq!(
+                            level[y + 1][x],
+                            Tile::Wall,
+                            "seed {seed} unsupported {:?} at ({x}, {y})",
+                            level[y][x]
+                        );
+                    }
+                }
+            }
+
+            // Spawn is safe and supported.
+            let (sx, sy) = (px.floor() as usize, py.floor() as usize);
+            assert!(
+                matches!(level[sy][sx], Tile::Empty),
+                "seed {seed} spawn tile {:?}",
+                level[sy][sx]
+            );
+            assert_eq!(level[sy + 1][sx], Tile::Wall, "seed {seed} spawn support");
+
+            // Hazard runs are at most 2 wide on any row.
+            for y in 0..LEVEL_HEIGHT {
+                let mut run = 0;
+                for x in 0..LEVEL_WIDTH {
+                    if level[y][x] == Tile::Hazard {
+                        run += 1;
+                        assert!(run <= 2, "seed {seed} hazard run of {run} at y={y}");
+                    } else {
+                        run = 0;
+                    }
+                }
+            }
+
+            // At most 8 diamonds are attempted.
+            assert!(
+                count(&level, Tile::Diamond) <= 8,
+                "seed {seed} diamond count"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod difficulty_tests {
+    use super::*;
+
+    #[test]
+    fn difficulty_scales_and_caps() {
+        let d1 = difficulty_for_level(1);
+        let d5 = difficulty_for_level(5);
+        let d10 = difficulty_for_level(10);
+        let d99 = difficulty_for_level(99);
+        assert!(d1.floor_hazard_chance < d5.floor_hazard_chance);
+        assert!(d5.floor_hazard_chance < d10.floor_hazard_chance);
+        assert_eq!(d10, d99);
+        assert!(d1.diamond_target < d10.diamond_target);
+    }
+
+    #[test]
+    fn diamond_target_is_guaranteed() {
+        for seed in 1..=200u32 {
+            let (level, _) = generate_level(seed);
+            let diamonds = level
+                .iter()
+                .flatten()
+                .filter(|&&t| t == Tile::Diamond)
+                .count();
+            assert_eq!(
+                diamonds,
+                difficulty_for_level(seed).diamond_target,
+                "seed {seed}"
+            );
+        }
+    }
+}
+
+/// Deterministic seed for the daily level, from days since the Unix epoch.
+/// Everyone playing on the same (UTC) day gets the same level.
+pub fn daily_seed(days_since_epoch: u64) -> u32 {
+    let mut rng = SimpleRng::new((days_since_epoch % (u32::MAX as u64)) as u32);
+    // Avoid small seeds, which are the campaign levels.
+    100_000 + rng.next_u32() % 900_000
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    #[test]
+    fn daily_seed_is_deterministic_and_varies_by_day() {
+        assert_eq!(daily_seed(20_000), daily_seed(20_000));
+        assert_ne!(daily_seed(20_000), daily_seed(20_001));
+        assert!(daily_seed(20_000) >= 100_000);
     }
 }
 
