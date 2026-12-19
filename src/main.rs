@@ -103,6 +103,18 @@ enum Screen {
     Victory,
 }
 
+/// A purely visual particle (sparkle, dust, burst).
+#[derive(Debug, Clone)]
+struct Particle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    life: f32,
+    glyph: &'static str,
+    color: PaletteColor,
+}
+
 /// The main game state and engine.
 struct Game {
     /// The 2D grid of tiles for the current level.
@@ -149,6 +161,9 @@ struct Game {
     prev_frame: Option<Frame>,
     truecolor: bool,
     facing: i8,
+    particles: Vec<Particle>,
+    transition_timer: f32,
+    shake_timer: f32,
 }
 
 impl Game {
@@ -201,9 +216,38 @@ impl Game {
                 .map(|v| v == "truecolor" || v == "24bit")
                 .unwrap_or(false),
             facing: 1,
+            particles: Vec::new(),
+            transition_timer: 0.4,
+            shake_timer: 0.0,
         };
         game.init_level();
         game
+    }
+
+    fn spawn_particles(
+        &mut self,
+        x: f32,
+        y: f32,
+        glyph: &'static str,
+        color: PaletteColor,
+        count: usize,
+    ) {
+        if !self.config.accessibility.animations {
+            return;
+        }
+        for i in 0..count {
+            let angle = (i as f32 / count as f32) * std::f32::consts::TAU;
+            let speed = 3.0 + (i % 3) as f32;
+            self.particles.push(Particle {
+                x,
+                y,
+                vx: angle.cos() * speed,
+                vy: angle.sin() * speed - 1.0,
+                life: 0.5,
+                glyph,
+                color,
+            });
+        }
     }
 
     fn persist_save(&self) {
@@ -240,6 +284,8 @@ impl Game {
         self.death_timer = 0.0;
         self.start_timer = 0.5;
         self.level_time = 0.0;
+        self.particles.clear();
+        self.transition_timer = 0.4;
         self.screen = Screen::Playing;
         self.init_level();
         self.message = format!(
@@ -286,6 +332,15 @@ impl Game {
             }
         }
         self.frame += 1;
+        self.transition_timer = (self.transition_timer - dt).max(0.0);
+        self.shake_timer = (self.shake_timer - dt).max(0.0);
+        for particle in &mut self.particles {
+            particle.life -= dt;
+            particle.x += particle.vx * dt;
+            particle.y += particle.vy * dt;
+            particle.vy += 6.0 * dt;
+        }
+        self.particles.retain(|particle| particle.life > 0.0);
         if !self.is_dead && !self.level_complete {
             self.level_time += dt;
         }
@@ -466,6 +521,8 @@ impl Game {
                     self.level[ty][tx] = Tile::Empty;
                     self.score += 500;
                     self.pending_bell = true;
+                    let color = theme_for_level(self.current_level).trophy;
+                    self.spawn_particles(tx as f32, ty as f32, "✦", color, 10);
                     self.message = format!(
                         "Got the Trophy! +500 points. Now reach the Exit ({})!",
                         if self.use_ascii { "][" } else { "E" }
@@ -474,6 +531,8 @@ impl Game {
                 Tile::Diamond => {
                     self.score += 100;
                     self.pending_bell = true;
+                    let color = theme_for_level(self.current_level).diamond;
+                    self.spawn_particles(tx as f32, ty as f32, "✧", color, 6);
                     self.level[ty][tx] = Tile::Empty;
                     self.message = "Collected a Diamond! +100 points".to_string();
                 }
@@ -482,6 +541,8 @@ impl Game {
                         self.level_complete = true;
                         self.score += 1000;
                         self.pending_bell = true;
+                        let color = theme_for_level(self.current_level).exit;
+                        self.spawn_particles(tx as f32, ty as f32, "✦", color, 14);
                         let new_best = self.save.record_completion(
                             self.current_level,
                             self.level_time,
@@ -507,6 +568,9 @@ impl Game {
                 Tile::Hazard => {
                     self.is_dead = true;
                     self.pending_bell = true;
+                    self.shake_timer = 0.25;
+                    let color = theme_for_level(self.current_level).hazard;
+                    self.spawn_particles(tx as f32, ty as f32, "✕", color, 8);
                     self.death_timer = 0.5;
                     self.lives -= 1;
                     if self.lives > 0 {
@@ -640,7 +704,34 @@ impl Game {
                 }
                 let top_surface = y == 0 || self.level[y - 1][x] != Tile::Wall;
                 let (glyph, color): (&str, Option<PaletteColor>) = match self.level[y][x] {
-                    Tile::Empty => (if self.use_ascii { "  " } else { " " }, None),
+                    Tile::Empty => {
+                        // Deterministic stars/sparkles plus a silhouette
+                        // ridge near the bottom, parallax-shifted by Dave.
+                        let shift = if self.config.accessibility.animations {
+                            (self.player.x / 4.0) as usize
+                        } else {
+                            0
+                        };
+                        let hash = ((x + shift) as u32).wrapping_mul(2654435761)
+                            ^ (y as u32).wrapping_mul(40503)
+                            ^ self.current_level.wrapping_mul(97);
+                        let ridge = LEVEL_HEIGHT - 2 - ((x + shift * 2) % 7 == 0) as usize;
+                        if y == ridge && (x + shift) % 3 != 0 {
+                            (
+                                if self.use_ascii { "▓▓" } else { "▓" },
+                                Some(theme.silhouette),
+                            )
+                        } else if hash.is_multiple_of(29) {
+                            (if self.use_ascii { "· " } else { "·" }, Some(theme.accent))
+                        } else if hash.is_multiple_of(61) {
+                            (
+                                if self.use_ascii { "✦ " } else { "✦" },
+                                Some(theme.silhouette),
+                            )
+                        } else {
+                            (if self.use_ascii { "  " } else { " " }, None)
+                        }
+                    }
                     Tile::Wall => {
                         if top_surface {
                             (
@@ -686,6 +777,47 @@ impl Game {
             }
             frame.push(row);
         }
+        // Particle overlay (visual only).
+        if self.config.accessibility.animations {
+            for particle in &self.particles {
+                let px = particle.x.floor() as i32;
+                let py = particle.y.floor() as i32;
+                if px >= 0 && py >= 0 && (px as usize) < LEVEL_WIDTH && (py as usize) < LEVEL_HEIGHT
+                {
+                    let cell_x = px as usize * if self.use_ascii { 2 } else { 1 };
+                    if let Some(row) = frame.get_mut(py as usize + 1)
+                        && cell_x < row.len()
+                    {
+                        row[cell_x] =
+                            self.bg_cell(particle.glyph, Some(particle.color), theme.background);
+                    }
+                }
+            }
+        }
+        // Level-start wipe transition.
+        if self.config.accessibility.animations && self.transition_timer > 0.0 {
+            let reveal = ((0.4 - self.transition_timer) / 0.4 * width as f32) as usize;
+            for row in frame.iter_mut().skip(1) {
+                for cell in row.iter_mut().skip(reveal) {
+                    *cell = self.bg_cell(" ", None, theme.background);
+                }
+            }
+        }
+        // Screen shake on death: shift level rows by one cell.
+        if self.config.accessibility.animations && self.shake_timer > 0.0 {
+            let dir = if (self.frame / 2).is_multiple_of(2) {
+                1
+            } else {
+                -1
+            };
+            for row in frame.iter_mut().skip(1).take(LEVEL_HEIGHT) {
+                if dir > 0 {
+                    row.rotate_right(1);
+                } else {
+                    row.rotate_left(1);
+                }
+            }
+        }
         // Message + HUD
         for text in [
             self.message.clone(),
@@ -724,7 +856,13 @@ impl Game {
         let theme = theme_for_level(self.current_level);
         let lines: Vec<String> = match self.screen {
             Screen::Title => vec![
-                "RUSTY DAVE".to_string(),
+                "██████╗ ██╗   ██╗███████╗████████╗██╗   ██╗".to_string(),
+                "██╔══██╗██║   ██║██╔════╝╚══██╔══╝╚██╗ ██╔╝".to_string(),
+                "██████╔╝██║   ██║███████╗   ██║    ╚████╔╝ ".to_string(),
+                "██╔══██╗██║   ██║╚════██║   ██║     ╚██╔╝  ".to_string(),
+                "██║  ██║╚██████╔╝███████║   ██║      ██║   ".to_string(),
+                "╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝      ╚═╝   ".to_string(),
+                "D A V E".to_string(),
                 String::new(),
                 "Collect the trophy, then reach the exit.".to_string(),
                 "Diamonds +100 | Trophy +500 | Level +1000".to_string(),
@@ -1538,5 +1676,19 @@ mod tests {
         assert_eq!(game.dave_glyph(), "◐");
         game.is_dead = true;
         assert_eq!(game.dave_glyph(), "✕");
+    }
+
+    #[test]
+    fn test_particles_spawn_and_expire() {
+        let mut game = Game::new(1, Config::default(), false);
+        let color = theme_for_level(1).diamond;
+        game.spawn_particles(5.0, 5.0, "✧", color, 6);
+        assert_eq!(game.particles.len(), 6);
+        game.update(0.6, &HashSet::new(), &HashSet::new());
+        assert!(game.particles.is_empty());
+        // No particles when animations are disabled.
+        game.config.accessibility.animations = false;
+        game.spawn_particles(5.0, 5.0, "✧", color, 6);
+        assert!(game.particles.is_empty());
     }
 }
