@@ -1,21 +1,74 @@
 use crossterm::{
     cursor,
     event::{
-        self, Event, KeyCode, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        self, Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     style::{Color, Print, ResetColor, SetForegroundColor},
     terminal::{
-        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-        enable_raw_mode,
+        self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode, supports_keyboard_enhancement,
     },
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, Tile, generate_level};
+
+/// Tracks currently held keys and keys newly pressed this frame.
+///
+/// Terminals with keyboard enhancement report key releases, so held keys are
+/// removed exactly. Terminals without it only send presses (with OS key
+/// repeat while held), so a key is treated as held for a short window after
+/// its last press/repeat event and then expires. Without this, keys stick
+/// forever on those terminals.
+struct InputState {
+    held: HashMap<KeyCode, Instant>,
+    newly_pressed: HashSet<KeyCode>,
+    release_events: bool,
+}
+
+impl InputState {
+    /// How long a key counts as held after its last press when the terminal
+    /// does not report releases. Long enough to bridge the OS key-repeat
+    /// delay in most setups, short enough that Dave stops soon after release.
+    const EXPIRY: Duration = Duration::from_millis(350);
+
+    fn new(release_events: bool) -> Self {
+        InputState {
+            held: HashMap::new(),
+            newly_pressed: HashSet::new(),
+            release_events,
+        }
+    }
+
+    fn press(&mut self, code: KeyCode, now: Instant, repeat: bool) {
+        if !repeat && !self.held.contains_key(&code) {
+            self.newly_pressed.insert(code);
+        }
+        self.held.insert(code, now);
+    }
+
+    fn release(&mut self, code: KeyCode) {
+        self.held.remove(&code);
+    }
+
+    /// Expire stale keys (no-release terminals only) and return the held set.
+    fn held_keys(&mut self, now: Instant) -> HashSet<KeyCode> {
+        if !self.release_events {
+            self.held
+                .retain(|_, last| now.duration_since(*last) < Self::EXPIRY);
+        }
+        self.held.keys().copied().collect()
+    }
+
+    /// Keys pressed for the first time since the last call.
+    fn take_newly_pressed(&mut self) -> HashSet<KeyCode> {
+        std::mem::take(&mut self.newly_pressed)
+    }
+}
 
 /// Represents the player character, Dave.
 struct Player {
@@ -140,8 +193,8 @@ impl Game {
 
     /// Updates the game state based on elapsed time (`dt`) and keyboard input.
     /// Handles physics, movement, collisions, and interactions.
-    fn update(&mut self, dt: f32, keys: &HashSet<KeyCode>) {
-        let restart_pressed = keys
+    fn update(&mut self, dt: f32, keys: &HashSet<KeyCode>, newly_pressed: &HashSet<KeyCode>) {
+        let restart_pressed = newly_pressed
             .iter()
             .any(|&k| self.config.key_matches(k, &self.config.keys.restart));
 
@@ -223,8 +276,12 @@ impl Game {
             }
         }
 
-        // Jump input and buffering
-        if jump_pressed {
+        // Jump input and buffering: only on the press edge, so holding
+        // jump does not auto-jump on every landing.
+        let jump_newly_pressed = newly_pressed
+            .iter()
+            .any(|&k| self.config.key_matches(k, &self.config.keys.jump));
+        if jump_newly_pressed {
             self.player.jump_buffer_timer = self.config.physics.jump_buffer_time;
         }
 
@@ -443,6 +500,69 @@ impl Game {
     }
 }
 
+/// Restores the terminal when dropped, including on error or panic paths
+/// that unwind through `main`. Without this, a failure after entering raw
+/// mode / the alternate screen leaves the user's terminal broken.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn setup(stdout: &mut io::Stdout) -> io::Result<Self> {
+        enable_raw_mode()?;
+        // From here on, failures must still restore the terminal, so create
+        // the guard before doing anything else that can fail.
+        let guard = TerminalGuard;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            cursor::Hide,
+            Clear(ClearType::All),
+        )?;
+        // Keyboard enhancement gives exact key-release events where the
+        // terminal supports it; ignore failure on legacy terminals.
+        let _ = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+        );
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        let _ = execute!(stdout, cursor::Show, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Minimum terminal size (columns, rows) needed to render the game.
+fn required_size(use_ascii: bool) -> (u16, u16) {
+    let width = LEVEL_WIDTH as u16 * if use_ascii { 2 } else { 1 };
+    // Title row + level + message row + score row.
+    let height = LEVEL_HEIGHT as u16 + 3;
+    (width, height)
+}
+
+fn terminal_fits(size: (u16, u16), use_ascii: bool) -> bool {
+    let (width, height) = required_size(use_ascii);
+    size.0 >= width && size.1 >= height
+}
+
+fn draw_too_small(stdout: &mut io::Stdout, size: (u16, u16), use_ascii: bool) -> io::Result<()> {
+    let (width, height) = required_size(use_ascii);
+    queue!(
+        stdout,
+        cursor::MoveTo(0, 0),
+        Clear(ClearType::All),
+        Print(format!(
+            "Terminal too small: Rusty Dave needs at least {width}x{height}, yours is {}x{}.\r\nResize the terminal to keep playing (Esc/Q to quit).",
+            size.0, size.1
+        ))
+    )?;
+    stdout.flush()
+}
+
 fn parse_args(args: &[String], max_level: u32) -> (u32, bool) {
     let mut start_level = 1;
     let mut use_ascii = false;
@@ -450,7 +570,7 @@ fn parse_args(args: &[String], max_level: u32) -> (u32, bool) {
         if arg == "--ascii" {
             use_ascii = true;
         } else if let Ok(level) = arg.parse::<u32>() {
-            start_level = level.clamp(1, max_level);
+            start_level = level.clamp(1, max_level.max(1));
         }
     }
     (start_level, use_ascii)
@@ -459,29 +579,24 @@ fn parse_args(args: &[String], max_level: u32) -> (u32, bool) {
 /// Entry point for the Rusty Dave game.
 /// Sets up the terminal, runs the game loop, and cleans up on exit.
 fn main() -> io::Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        cursor::Hide,
-        Clear(ClearType::All),
-    )?;
-
-    // Try to enable keyboard enhancement for better input handling (e.g. in Windows Terminal or modern Unix terminals)
-    // We ignore the error if it's not supported (e.g. in legacy Windows Console)
-    let _ = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
-    );
-
-    let config = Config::load();
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            std::process::exit(2);
+        }
+    };
     let args: Vec<String> = std::env::args().collect();
     let (start_level, use_ascii) = parse_args(&args, config.max_level);
 
+    let mut stdout = io::stdout();
+    let guard = TerminalGuard::setup(&mut stdout)?;
+    let mut term_size = terminal::size().unwrap_or((0, 0));
+
     let mut game = Game::new(start_level, config, use_ascii);
     let mut last_tick = Instant::now();
-    let mut keys = HashSet::new();
+    let release_events = supports_keyboard_enhancement().unwrap_or(false);
+    let mut input = InputState::new(release_events);
 
     while game.running {
         let now = Instant::now();
@@ -489,26 +604,46 @@ fn main() -> io::Result<()> {
         last_tick = now;
 
         while event::poll(Duration::from_millis(0))? {
-            if let Event::Key(key_event) = event::read()? {
-                match key_event.kind {
-                    KeyEventKind::Press | KeyEventKind::Repeat => {
-                        keys.insert(key_event.code);
-                    }
-                    KeyEventKind::Release => {
-                        keys.remove(&key_event.code);
+            match event::read()? {
+                Event::Resize(width, height) => {
+                    term_size = (width, height);
+                    queue!(stdout, Clear(ClearType::All))?;
+                }
+                Event::Key(key_event) => {
+                    let ctrl_c = key_event.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key_event.code, KeyCode::Char('c') | KeyCode::Char('C'));
+                    match key_event.kind {
+                        KeyEventKind::Press => {
+                            input.press(key_event.code, Instant::now(), false);
+                            if ctrl_c
+                                || game
+                                    .config
+                                    .key_matches(key_event.code, &game.config.keys.quit)
+                            {
+                                game.running = false;
+                            }
+                        }
+                        KeyEventKind::Repeat => {
+                            input.press(key_event.code, Instant::now(), true);
+                        }
+                        KeyEventKind::Release => {
+                            input.release(key_event.code);
+                        }
                     }
                 }
-
-                if game
-                    .config
-                    .key_matches(key_event.code, &game.config.keys.quit)
-                {
-                    game.running = false;
-                }
+                _ => {}
             }
         }
 
-        game.update(dt, &keys);
+        if !terminal_fits(term_size, use_ascii) {
+            draw_too_small(&mut stdout, term_size, use_ascii)?;
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        let held = input.held_keys(Instant::now());
+        let newly_pressed = input.take_newly_pressed();
+        game.update(dt, &held, &newly_pressed);
         game.draw(&mut stdout)?;
 
         let elapsed = now.elapsed();
@@ -517,9 +652,7 @@ fn main() -> io::Result<()> {
         }
     }
 
-    let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-    execute!(stdout, cursor::Show, LeaveAlternateScreen)?;
-    disable_raw_mode()?;
+    drop(guard);
 
     if game.won {
         println!("CONGRATULATIONS! You escaped with the trophy!");
@@ -565,6 +698,11 @@ mod tests {
             parse_args(&["exe".to_string(), "20".to_string()], max),
             (max, false)
         );
+        // A zero max_level (rejected by config validation) must not panic.
+        assert_eq!(
+            parse_args(&["exe".to_string(), "5".to_string()], 0),
+            (1, false)
+        );
         assert_eq!(
             parse_args(&["exe".to_string(), "--ascii".to_string()], max),
             (1, true)
@@ -605,7 +743,7 @@ mod tests {
 
         // Mock a small update to trigger interaction
         let keys = HashSet::new();
-        game.update(0.01, &keys);
+        game.update(0.01, &keys, &HashSet::new());
 
         assert_eq!(game.score, 100);
         assert_eq!(game.level[10][10], Tile::Empty);
@@ -621,9 +759,51 @@ mod tests {
         game.player.y = 10.0;
 
         let keys = HashSet::new();
-        game.update(0.01, &keys);
+        game.update(0.01, &keys, &HashSet::new());
 
         assert_eq!(game.lives, 2);
         assert!(game.is_dead);
+    }
+
+    #[test]
+    fn test_input_expires_without_release_events() {
+        let mut input = InputState::new(false);
+        let t0 = Instant::now();
+        input.press(KeyCode::Left, t0, false);
+        assert!(input.held_keys(t0).contains(&KeyCode::Left));
+        // No release event ever arrives; the key must not stick forever.
+        let later = t0 + InputState::EXPIRY + Duration::from_millis(1);
+        assert!(!input.held_keys(later).contains(&KeyCode::Left));
+    }
+
+    #[test]
+    fn test_input_release_events_are_exact() {
+        let mut input = InputState::new(true);
+        let t0 = Instant::now();
+        input.press(KeyCode::Left, t0, false);
+        let much_later = t0 + Duration::from_secs(10);
+        assert!(input.held_keys(much_later).contains(&KeyCode::Left));
+        input.release(KeyCode::Left);
+        assert!(!input.held_keys(much_later).contains(&KeyCode::Left));
+    }
+
+    #[test]
+    fn test_input_newly_pressed_only_on_first_press() {
+        let mut input = InputState::new(true);
+        let t0 = Instant::now();
+        input.press(KeyCode::Char(' '), t0, false);
+        input.press(KeyCode::Char(' '), t0, true); // OS repeat while held
+        assert_eq!(input.take_newly_pressed().len(), 1);
+        assert!(input.take_newly_pressed().is_empty());
+    }
+
+    #[test]
+    fn test_required_terminal_size() {
+        assert_eq!(required_size(false), (60, 23));
+        assert_eq!(required_size(true), (120, 23));
+        assert!(terminal_fits((80, 24), false));
+        assert!(!terminal_fits((80, 24), true));
+        assert!(!terminal_fits((120, 22), true));
+        assert!(terminal_fits((120, 23), true));
     }
 }

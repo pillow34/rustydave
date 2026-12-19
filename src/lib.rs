@@ -7,7 +7,6 @@
 use crossterm::event::KeyCode;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
 
 /// Width of the game level in tiles.
 pub const LEVEL_WIDTH: usize = 60;
@@ -15,6 +14,7 @@ pub const LEVEL_WIDTH: usize = 60;
 pub const LEVEL_HEIGHT: usize = 20;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct PhysicsConfig {
     /// Target horizontal velocity in units/second.
     pub target_vx: f32,
@@ -37,6 +37,7 @@ pub struct PhysicsConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct KeysConfig {
     /// Keys mapped to moving left.
     pub left: Vec<String>,
@@ -56,8 +57,10 @@ pub struct Config {
     #[serde(default = "default_max_level")]
     pub max_level: u32,
     /// Physics-related constants.
+    #[serde(default)]
     pub physics: PhysicsConfig,
     /// Keyboard mapping configuration.
+    #[serde(default)]
     pub keys: KeysConfig,
 }
 
@@ -65,45 +68,128 @@ fn default_max_level() -> u32 {
     10
 }
 
+impl Default for PhysicsConfig {
+    fn default() -> Self {
+        PhysicsConfig {
+            target_vx: 30.0,
+            accel_ground: 200.0,
+            accel_air: 80.0,
+            jump_vy: -28.0,
+            gravity: 80.0,
+            coyote_time: 0.1,
+            jump_buffer_time: 0.1,
+            jump_release_gravity_mult: 3.0,
+            friction: 400.0,
+        }
+    }
+}
+
+impl Default for KeysConfig {
+    fn default() -> Self {
+        KeysConfig {
+            left: vec!["Left".to_string(), "a".to_string(), "A".to_string()],
+            right: vec!["Right".to_string(), "d".to_string(), "D".to_string()],
+            jump: vec![
+                "Up".to_string(),
+                "w".to_string(),
+                "W".to_string(),
+                "Space".to_string(),
+            ],
+            quit: vec!["Esc".to_string(), "q".to_string(), "Q".to_string()],
+            restart: vec!["Enter".to_string()],
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
-            max_level: 10,
-            physics: PhysicsConfig {
-                target_vx: 30.0,
-                accel_ground: 200.0,
-                accel_air: 80.0,
-                jump_vy: -28.0,
-                gravity: 80.0,
-                coyote_time: 0.1,
-                jump_buffer_time: 0.1,
-                jump_release_gravity_mult: 3.0,
-                friction: 400.0,
-            },
-            keys: KeysConfig {
-                left: vec!["Left".to_string(), "a".to_string(), "A".to_string()],
-                right: vec!["Right".to_string(), "d".to_string(), "D".to_string()],
-                jump: vec![
-                    "Up".to_string(),
-                    "w".to_string(),
-                    "W".to_string(),
-                    "Space".to_string(),
-                ],
-                quit: vec!["Esc".to_string(), "q".to_string(), "Q".to_string()],
-                restart: vec!["Enter".to_string()],
-            },
+            max_level: default_max_level(),
+            physics: PhysicsConfig::default(),
+            keys: KeysConfig::default(),
         }
     }
 }
 
 impl Config {
-    /// Loads the configuration from `config.toml`, or returns defaults if loading fails.
-    pub fn load() -> Self {
-        fs::read_to_string("config.toml")
-            .and_then(|content| {
-                toml::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-            })
-            .unwrap_or_else(|_| Config::default())
+    /// Parses and validates configuration from a TOML string.
+    /// Missing fields fall back to defaults, so partial configs work.
+    pub fn from_toml_str(content: &str) -> Result<Self, String> {
+        let config: Config =
+            toml::from_str(content).map_err(|e| format!("invalid config.toml: {e}"))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Loads `config.toml` from the current directory.
+    /// A missing file yields defaults; a present but invalid file is an
+    /// error, so typos are reported instead of silently ignored.
+    pub fn load() -> Result<Self, String> {
+        match fs::read_to_string("config.toml") {
+            Ok(content) => Config::from_toml_str(&content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(format!("could not read config.toml: {e}")),
+        }
+    }
+
+    /// Checks that configuration values are usable by the game.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_level == 0 {
+            return Err("max_level must be at least 1".to_string());
+        }
+        let p = &self.physics;
+        let checks: [(&str, bool); 9] = [
+            ("physics.target_vx must be positive", p.target_vx > 0.0),
+            (
+                "physics.accel_ground must not be negative",
+                p.accel_ground >= 0.0,
+            ),
+            ("physics.accel_air must not be negative", p.accel_air >= 0.0),
+            ("physics.jump_vy must be negative", p.jump_vy < 0.0),
+            ("physics.gravity must be positive", p.gravity > 0.0),
+            (
+                "physics.coyote_time must be between 0 and 1",
+                (0.0..=1.0).contains(&p.coyote_time),
+            ),
+            (
+                "physics.jump_buffer_time must be between 0 and 1",
+                (0.0..=1.0).contains(&p.jump_buffer_time),
+            ),
+            (
+                "physics.jump_release_gravity_mult must be at least 1",
+                p.jump_release_gravity_mult >= 1.0,
+            ),
+            ("physics.friction must not be negative", p.friction >= 0.0),
+        ];
+        for (message, ok) in checks {
+            if !ok {
+                return Err(message.to_string());
+            }
+        }
+        let key_lists: [(&str, &[String]); 5] = [
+            ("keys.left", &self.keys.left),
+            ("keys.right", &self.keys.right),
+            ("keys.jump", &self.keys.jump),
+            ("keys.quit", &self.keys.quit),
+            ("keys.restart", &self.keys.restart),
+        ];
+        for (name, list) in key_lists {
+            if list.is_empty() {
+                return Err(format!("{name} must bind at least one key"));
+            }
+            for key in list {
+                let known = matches!(
+                    key.as_str(),
+                    "Left" | "Right" | "Up" | "Down" | "Enter" | "Esc" | "Space"
+                ) || key.chars().count() == 1;
+                if !known {
+                    return Err(format!(
+                        "unknown key '{key}' in {name} (use a single character or Left/Right/Up/Down/Enter/Esc/Space)"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks if a given `KeyCode` matches any of the keys in the provided `key_list`.
@@ -117,7 +203,7 @@ impl Config {
                 "Enter" => code == KeyCode::Enter,
                 "Esc" => code == KeyCode::Esc,
                 "Space" => code == KeyCode::Char(' '),
-                s if s.len() == 1 => {
+                s if s.chars().count() == 1 => {
                     let c = s.chars().next().unwrap();
                     code == KeyCode::Char(c)
                         || code == KeyCode::Char(c.to_lowercase().next().unwrap())
@@ -444,4 +530,38 @@ pub fn generate_level(level_num: u32) -> ([[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], (
     }
 
     (level, (player_x, player_y))
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn partial_config_uses_defaults_for_the_rest() {
+        let config = Config::from_toml_str("max_level = 3").unwrap();
+        assert_eq!(config.max_level, 3);
+        assert_eq!(config.physics.gravity, 80.0);
+        assert!(config.keys.left.contains(&"Left".to_string()));
+    }
+
+    #[test]
+    fn partial_physics_config_uses_defaults_for_the_rest() {
+        let config = Config::from_toml_str("[physics]\ngravity = 40.0").unwrap();
+        assert_eq!(config.physics.gravity, 40.0);
+        assert_eq!(config.physics.target_vx, 30.0);
+    }
+
+    #[test]
+    fn max_level_zero_is_rejected_not_a_panic() {
+        let err = Config::from_toml_str("max_level = 0").unwrap_err();
+        assert!(err.contains("max_level"));
+    }
+
+    #[test]
+    fn invalid_physics_and_keys_are_rejected() {
+        assert!(Config::from_toml_str("[physics]\ngravity = -1.0").is_err());
+        assert!(Config::from_toml_str("[keys]\nleft = [\"Banana\"]").is_err());
+        assert!(Config::from_toml_str("[keys]\nquit = []").is_err());
+        assert!(Config::from_toml_str("this is not toml = =").is_err());
+    }
 }
