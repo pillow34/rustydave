@@ -1,21 +1,74 @@
 use crossterm::{
     cursor,
     event::{
-        self, Event, KeyCode, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        self, Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     style::{Color, Print, ResetColor, SetForegroundColor},
     terminal::{
         Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-        enable_raw_mode,
+        enable_raw_mode, supports_keyboard_enhancement,
     },
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use rustydave::{Config, LEVEL_HEIGHT, LEVEL_WIDTH, Tile, generate_level};
+
+/// Tracks currently held keys and keys newly pressed this frame.
+///
+/// Terminals with keyboard enhancement report key releases, so held keys are
+/// removed exactly. Terminals without it only send presses (with OS key
+/// repeat while held), so a key is treated as held for a short window after
+/// its last press/repeat event and then expires. Without this, keys stick
+/// forever on those terminals.
+struct InputState {
+    held: HashMap<KeyCode, Instant>,
+    newly_pressed: HashSet<KeyCode>,
+    release_events: bool,
+}
+
+impl InputState {
+    /// How long a key counts as held after its last press when the terminal
+    /// does not report releases. Long enough to bridge the OS key-repeat
+    /// delay in most setups, short enough that Dave stops soon after release.
+    const EXPIRY: Duration = Duration::from_millis(350);
+
+    fn new(release_events: bool) -> Self {
+        InputState {
+            held: HashMap::new(),
+            newly_pressed: HashSet::new(),
+            release_events,
+        }
+    }
+
+    fn press(&mut self, code: KeyCode, now: Instant, repeat: bool) {
+        if !repeat && !self.held.contains_key(&code) {
+            self.newly_pressed.insert(code);
+        }
+        self.held.insert(code, now);
+    }
+
+    fn release(&mut self, code: KeyCode) {
+        self.held.remove(&code);
+    }
+
+    /// Expire stale keys (no-release terminals only) and return the held set.
+    fn held_keys(&mut self, now: Instant) -> HashSet<KeyCode> {
+        if !self.release_events {
+            self.held
+                .retain(|_, last| now.duration_since(*last) < Self::EXPIRY);
+        }
+        self.held.keys().copied().collect()
+    }
+
+    /// Keys pressed for the first time since the last call.
+    fn take_newly_pressed(&mut self) -> HashSet<KeyCode> {
+        std::mem::take(&mut self.newly_pressed)
+    }
+}
 
 /// Represents the player character, Dave.
 struct Player {
@@ -140,8 +193,8 @@ impl Game {
 
     /// Updates the game state based on elapsed time (`dt`) and keyboard input.
     /// Handles physics, movement, collisions, and interactions.
-    fn update(&mut self, dt: f32, keys: &HashSet<KeyCode>) {
-        let restart_pressed = keys
+    fn update(&mut self, dt: f32, keys: &HashSet<KeyCode>, newly_pressed: &HashSet<KeyCode>) {
+        let restart_pressed = newly_pressed
             .iter()
             .any(|&k| self.config.key_matches(k, &self.config.keys.restart));
 
@@ -223,8 +276,12 @@ impl Game {
             }
         }
 
-        // Jump input and buffering
-        if jump_pressed {
+        // Jump input and buffering: only on the press edge, so holding
+        // jump does not auto-jump on every landing.
+        let jump_newly_pressed = newly_pressed
+            .iter()
+            .any(|&k| self.config.key_matches(k, &self.config.keys.jump));
+        if jump_newly_pressed {
             self.player.jump_buffer_timer = self.config.physics.jump_buffer_time;
         }
 
@@ -481,7 +538,8 @@ fn main() -> io::Result<()> {
 
     let mut game = Game::new(start_level, config, use_ascii);
     let mut last_tick = Instant::now();
-    let mut keys = HashSet::new();
+    let release_events = supports_keyboard_enhancement().unwrap_or(false);
+    let mut input = InputState::new(release_events);
 
     while game.running {
         let now = Instant::now();
@@ -490,25 +548,32 @@ fn main() -> io::Result<()> {
 
         while event::poll(Duration::from_millis(0))? {
             if let Event::Key(key_event) = event::read()? {
+                let ctrl_c = key_event.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key_event.code, KeyCode::Char('c') | KeyCode::Char('C'));
                 match key_event.kind {
-                    KeyEventKind::Press | KeyEventKind::Repeat => {
-                        keys.insert(key_event.code);
+                    KeyEventKind::Press => {
+                        input.press(key_event.code, Instant::now(), false);
+                        if ctrl_c
+                            || game
+                                .config
+                                .key_matches(key_event.code, &game.config.keys.quit)
+                        {
+                            game.running = false;
+                        }
+                    }
+                    KeyEventKind::Repeat => {
+                        input.press(key_event.code, Instant::now(), true);
                     }
                     KeyEventKind::Release => {
-                        keys.remove(&key_event.code);
+                        input.release(key_event.code);
                     }
-                }
-
-                if game
-                    .config
-                    .key_matches(key_event.code, &game.config.keys.quit)
-                {
-                    game.running = false;
                 }
             }
         }
 
-        game.update(dt, &keys);
+        let held = input.held_keys(Instant::now());
+        let newly_pressed = input.take_newly_pressed();
+        game.update(dt, &held, &newly_pressed);
         game.draw(&mut stdout)?;
 
         let elapsed = now.elapsed();
@@ -605,7 +670,7 @@ mod tests {
 
         // Mock a small update to trigger interaction
         let keys = HashSet::new();
-        game.update(0.01, &keys);
+        game.update(0.01, &keys, &HashSet::new());
 
         assert_eq!(game.score, 100);
         assert_eq!(game.level[10][10], Tile::Empty);
@@ -621,9 +686,41 @@ mod tests {
         game.player.y = 10.0;
 
         let keys = HashSet::new();
-        game.update(0.01, &keys);
+        game.update(0.01, &keys, &HashSet::new());
 
         assert_eq!(game.lives, 2);
         assert!(game.is_dead);
+    }
+
+    #[test]
+    fn test_input_expires_without_release_events() {
+        let mut input = InputState::new(false);
+        let t0 = Instant::now();
+        input.press(KeyCode::Left, t0, false);
+        assert!(input.held_keys(t0).contains(&KeyCode::Left));
+        // No release event ever arrives; the key must not stick forever.
+        let later = t0 + InputState::EXPIRY + Duration::from_millis(1);
+        assert!(!input.held_keys(later).contains(&KeyCode::Left));
+    }
+
+    #[test]
+    fn test_input_release_events_are_exact() {
+        let mut input = InputState::new(true);
+        let t0 = Instant::now();
+        input.press(KeyCode::Left, t0, false);
+        let much_later = t0 + Duration::from_secs(10);
+        assert!(input.held_keys(much_later).contains(&KeyCode::Left));
+        input.release(KeyCode::Left);
+        assert!(!input.held_keys(much_later).contains(&KeyCode::Left));
+    }
+
+    #[test]
+    fn test_input_newly_pressed_only_on_first_press() {
+        let mut input = InputState::new(true);
+        let t0 = Instant::now();
+        input.press(KeyCode::Char(' '), t0, false);
+        input.press(KeyCode::Char(' '), t0, true); // OS repeat while held
+        assert_eq!(input.take_newly_pressed().len(), 1);
+        assert!(input.take_newly_pressed().is_empty());
     }
 }
