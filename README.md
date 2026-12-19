@@ -2,6 +2,10 @@
 
 Rusty Dave is a terminal-based platformer game written in Rust, inspired by classic games like "Dangerous Dave". It features procedural level generation, simple physics, and retro terminal graphics.
 
+![Rusty Dave gameplay (classic mode)](docs/gameplay.gif)
+
+![Rusty Dave gameplay (ASCII mode)](docs/gameplay-ascii.gif)
+
 ## Installation
 
 You need a recent stable Rust toolchain (2024 edition).
