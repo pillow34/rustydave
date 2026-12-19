@@ -572,3 +572,370 @@ mod config_tests {
         assert!(Config::from_toml_str("this is not toml = =").is_err());
     }
 }
+
+/// Result of physics-based level validation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidationReport {
+    /// Trophy can be reached from spawn without touching a hazard.
+    pub trophy_reachable: bool,
+    /// Exit can be reached after collecting the trophy.
+    pub exit_reachable: bool,
+    /// Diamonds reachable from spawn (with or without the trophy).
+    pub diamonds_reachable: usize,
+    /// Total diamonds in the level.
+    pub diamonds_total: usize,
+}
+
+impl ValidationReport {
+    /// A level is solvable when the trophy, then the exit, can be reached.
+    pub fn is_solvable(&self) -> bool {
+        self.trophy_reachable && self.exit_reachable
+    }
+}
+
+type Cell = (usize, usize);
+
+fn tile_at(level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], x: f32, y: f32) -> Option<Tile> {
+    let (tx, ty) = (x.floor() as i32, y.floor() as i32);
+    if tx < 0 || tx >= LEVEL_WIDTH as i32 || ty < 0 || ty >= LEVEL_HEIGHT as i32 {
+        None
+    } else {
+        Some(level[ty as usize][tx as usize])
+    }
+}
+
+fn is_wall(level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], x: f32, y: f32) -> bool {
+    tile_at(level, x, y).is_none_or(|t| t == Tile::Wall)
+}
+
+fn is_standable(level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT], cell: Cell) -> bool {
+    let (x, y) = cell;
+    y + 1 < LEVEL_HEIGHT
+        && level[y][x] != Tile::Wall
+        && level[y][x] != Tile::Hazard
+        && level[y + 1][x] == Tile::Wall
+}
+
+/// Outcome of one simulated trajectory from a standable cell.
+#[derive(Default)]
+struct Trajectory {
+    landing: Option<Cell>,
+    touched_trophy: bool,
+    /// Exit touched at a point where the trophy was already held
+    /// (either before the trajectory or earlier within it).
+    touched_exit_with_trophy: bool,
+    touched_exit: bool,
+    diamonds: Vec<Cell>,
+}
+
+/// Simulates one jump/fall arc using the game's physics constants and
+/// collision rules (point player, axis-separated movement, substeps).
+#[allow(clippy::too_many_arguments)]
+fn simulate(
+    level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT],
+    physics: &PhysicsConfig,
+    start: Cell,
+    start_x_offset: f32,
+    initial_vx: f32,
+    jump: bool,
+    air_dir: f32,
+    hold_jump: bool,
+    has_trophy: bool,
+) -> Trajectory {
+    let dt = 1.0 / 240.0;
+    let mut x = start.0 as f32 + start_x_offset;
+    let mut y = start.1 as f32 + 0.99;
+    let mut vx = initial_vx;
+    let mut vy = if jump { physics.jump_vy } else { 0.0 };
+    let mut out = Trajectory::default();
+    let mut trophy = has_trophy;
+    let mut airborne = jump;
+
+    for _ in 0..(240 * 3) {
+        // Air control / friction, mirroring Game::update.
+        if air_dir != 0.0 {
+            let target = air_dir * physics.target_vx;
+            if vx < target {
+                vx = (vx + physics.accel_air * dt).min(target);
+            } else if vx > target {
+                vx = (vx - physics.accel_air * dt).max(target);
+            }
+        } else if vx > 0.0 {
+            vx = (vx - physics.friction * 0.5 * dt).max(0.0);
+        } else if vx < 0.0 {
+            vx = (vx + physics.friction * 0.5 * dt).min(0.0);
+        }
+
+        let gravity = if vy < 0.0 && !hold_jump {
+            physics.gravity * physics.jump_release_gravity_mult
+        } else {
+            physics.gravity
+        };
+        vy = (vy + gravity * dt).min(physics.max_fall_speed);
+
+        // Vertical movement and collision.
+        let next_y = y + vy * dt;
+        if is_wall(level, x, next_y) {
+            if vy > 0.0 {
+                y = next_y.floor() - 0.01;
+                if airborne {
+                    let cell = (x.floor() as usize, y.floor() as usize);
+                    if is_standable(level, cell) {
+                        out.landing = Some(cell);
+                    }
+                    return out;
+                }
+            } else {
+                y = next_y.floor() + 1.0;
+            }
+            vy = 0.0;
+        } else {
+            y = next_y;
+            if !is_wall(level, x, y + 0.1) {
+                airborne = true;
+            }
+        }
+
+        // Horizontal movement and collision.
+        let next_x = x + vx * dt;
+        if is_wall(level, next_x, y) {
+            vx = 0.0;
+            x = if next_x > x {
+                next_x.floor() - 0.01
+            } else {
+                next_x.floor() + 1.0
+            };
+        } else {
+            x = next_x;
+        }
+
+        // Tile interaction at the player's cell.
+        match tile_at(level, x, y) {
+            Some(Tile::Hazard) => return out, // died: no landing, no carry-over
+            Some(Tile::Trophy) => {
+                out.touched_trophy = true;
+                trophy = true;
+            }
+            Some(Tile::Exit) => {
+                out.touched_exit = true;
+                if trophy {
+                    out.touched_exit_with_trophy = true;
+                }
+            }
+            Some(Tile::Diamond) => {
+                let cell = (x.floor() as usize, y.floor() as usize);
+                if !out.diamonds.contains(&cell) {
+                    out.diamonds.push(cell);
+                }
+            }
+            _ => {}
+        }
+        if out.touched_exit_with_trophy {
+            return out;
+        }
+    }
+    out
+}
+
+/// Validates a level by simulating the game's actual physics.
+///
+/// Reachability is explored over standable cells: walking to adjacent
+/// standable cells, plus simulated jump/fall trajectories with a range of
+/// take-off speeds, air-control directions and jump holds. Unlike a grid
+/// BFS, trajectories cannot pass through ceilings or walls, and hazards
+/// end a trajectory. This is conservative: it may miss exotic manoeuvres
+/// (for example coyote-time jumps after walking off an edge at partial
+/// speed), so a level it accepts is genuinely solvable, while a level it
+/// rejects is *probably* unsolvable.
+pub fn validate_level(
+    level: &[[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT],
+    spawn: (f32, f32),
+    config: &Config,
+) -> ValidationReport {
+    let physics = &config.physics;
+    let diamonds_total = level
+        .iter()
+        .flatten()
+        .filter(|&&t| t == Tile::Diamond)
+        .count();
+    let mut report = ValidationReport {
+        trophy_reachable: false,
+        exit_reachable: false,
+        diamonds_reachable: 0,
+        diamonds_total,
+    };
+
+    let start = (spawn.0.floor() as usize, spawn.1.floor() as usize);
+    if !is_standable(level, start) {
+        return report;
+    }
+
+    use std::collections::{HashSet, VecDeque};
+    let mut visited: HashSet<(Cell, bool)> = HashSet::new();
+    let mut queue: VecDeque<(Cell, bool)> = VecDeque::new();
+    let mut diamonds_seen: HashSet<Cell> = HashSet::new();
+    visited.insert((start, false));
+    queue.push_back((start, false));
+
+    while let Some((cell, has_trophy)) = queue.pop_front() {
+        if level[cell.1][cell.0] == Tile::Trophy {
+            report.trophy_reachable = true;
+        }
+        if has_trophy && level[cell.1][cell.0] == Tile::Exit {
+            report.exit_reachable = true;
+        }
+        if level[cell.1][cell.0] == Tile::Diamond {
+            diamonds_seen.insert(cell);
+        }
+
+        let mut enqueue = |next: Cell, trophy: bool, queue: &mut VecDeque<(Cell, bool)>| {
+            if visited.insert((next, trophy)) {
+                queue.push_back((next, trophy));
+            }
+        };
+
+        // Walk to adjacent standable cells.
+        for dx in [-1i32, 1] {
+            let nx = cell.0 as i32 + dx;
+            if nx >= 0 && nx < LEVEL_WIDTH as i32 {
+                let next = (nx as usize, cell.1);
+                if is_standable(level, next) {
+                    let trophy = has_trophy || level[next.1][next.0] == Tile::Trophy;
+                    enqueue(next, trophy, &mut queue);
+                }
+            }
+        }
+
+        // Simulated jump and fall trajectories.
+        let speeds = [
+            -physics.target_vx,
+            -physics.target_vx / 2.0,
+            0.0,
+            physics.target_vx / 2.0,
+            physics.target_vx,
+        ];
+        for &vx in &speeds {
+            for air_dir in [-1.0f32, 0.0, 1.0] {
+                for hold in [true, false] {
+                    let traj = simulate(
+                        level, physics, cell, 0.5, vx, true, air_dir, hold, has_trophy,
+                    );
+                    if traj.touched_trophy {
+                        report.trophy_reachable = true;
+                    }
+                    if traj.touched_exit_with_trophy {
+                        report.exit_reachable = true;
+                    }
+                    diamonds_seen.extend(traj.diamonds.iter().copied());
+                    if let Some(landing) = traj.landing {
+                        enqueue(landing, has_trophy || traj.touched_trophy, &mut queue);
+                    }
+                }
+            }
+        }
+        // Walk-off falls from each edge of the cell.
+        for (offset, vx) in [(0.01f32, -physics.target_vx), (0.99, physics.target_vx)] {
+            for air_dir in [-1.0f32, 0.0, 1.0] {
+                let traj = simulate(
+                    level, physics, cell, offset, vx, false, air_dir, true, has_trophy,
+                );
+                if traj.touched_trophy {
+                    report.trophy_reachable = true;
+                }
+                if traj.touched_exit_with_trophy {
+                    report.exit_reachable = true;
+                }
+                diamonds_seen.extend(traj.diamonds.iter().copied());
+                if let Some(landing) = traj.landing {
+                    enqueue(landing, has_trophy || traj.touched_trophy, &mut queue);
+                }
+            }
+        }
+    }
+
+    report.diamonds_reachable = diamonds_seen.len();
+    report
+}
+
+#[cfg(test)]
+mod validator_tests {
+    use super::*;
+
+    fn bordered_level() -> [[Tile; LEVEL_WIDTH]; LEVEL_HEIGHT] {
+        let mut level = [[Tile::Empty; LEVEL_WIDTH]; LEVEL_HEIGHT];
+        for x in 0..LEVEL_WIDTH {
+            level[0][x] = Tile::Wall;
+            level[LEVEL_HEIGHT - 1][x] = Tile::Wall;
+        }
+        for y in 0..LEVEL_HEIGHT {
+            level[y][0] = Tile::Wall;
+            level[y][LEVEL_WIDTH - 1] = Tile::Wall;
+        }
+        level
+    }
+
+    #[test]
+    fn flat_level_is_solvable() {
+        let mut level = bordered_level();
+        level[18][10] = Tile::Trophy;
+        level[18][20] = Tile::Exit;
+        level[18][15] = Tile::Diamond;
+        let report = validate_level(&level, (2.0, 18.99), &Config::default());
+        assert!(report.is_solvable(), "{report:?}");
+        assert_eq!(report.diamonds_reachable, 1);
+    }
+
+    #[test]
+    fn sealed_trophy_is_not_solvable() {
+        let mut level = bordered_level();
+        // Trophy boxed in by walls on all sides.
+        level[18][30] = Tile::Trophy;
+        level[17][29] = Tile::Wall;
+        level[17][30] = Tile::Wall;
+        level[17][31] = Tile::Wall;
+        level[18][29] = Tile::Wall;
+        level[18][31] = Tile::Wall;
+        level[18][20] = Tile::Exit;
+        let report = validate_level(&level, (2.0, 18.99), &Config::default());
+        assert!(!report.trophy_reachable, "{report:?}");
+        assert!(!report.is_solvable());
+    }
+
+    #[test]
+    fn ceiling_blocks_jump_that_grid_bfs_would_allow() {
+        let mut level = bordered_level();
+        // Platform 4 tiles up (jumpable height) but with a solid ceiling
+        // directly above the whole floor, so no arc can get through.
+        for x in 1..LEVEL_WIDTH - 1 {
+            level[15][x] = Tile::Wall;
+        }
+        for x in 40..50 {
+            level[14][x] = Tile::Wall;
+        }
+        level[13][45] = Tile::Trophy;
+        level[18][20] = Tile::Exit;
+        let report = validate_level(&level, (2.0, 18.99), &Config::default());
+        assert!(!report.trophy_reachable, "{report:?}");
+    }
+
+    #[test]
+    fn hazard_floor_must_be_jumped_not_walked() {
+        let mut level = bordered_level();
+        level[18][10] = Tile::Trophy;
+        level[18][20] = Tile::Exit;
+        // Two hazards on the floor between spawn and trophy: jumpable.
+        level[18][5] = Tile::Hazard;
+        level[18][6] = Tile::Hazard;
+        let report = validate_level(&level, (2.0, 18.99), &Config::default());
+        assert!(report.is_solvable(), "{report:?}");
+    }
+
+    #[test]
+    fn campaign_levels_are_solvable() {
+        for seed in 1..=10 {
+            let (level, spawn) = generate_level(seed);
+            let report = validate_level(&level, spawn, &Config::default());
+            assert!(report.is_solvable(), "seed {seed}: {report:?}");
+        }
+    }
+}
