@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-19
+
+### Fixed
+- Rare seeds (found by a 500-seed validator sweep) could generate levels the physics validator could not prove solvable; the game now deterministically falls back to a provably solvable seed, so daily/seed/endless modes never serve an impossible level.
+
+### Changed
+- README install section leads with prebuilt binaries; docs pass for launch.
+- v1.0: campaign, seed/daily/endless modes, save data, themes and accessibility options are stable.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added
