@@ -573,6 +573,26 @@ mod config_tests {
     }
 }
 
+/// Deterministic seed for the daily level, from days since the Unix epoch.
+/// Everyone playing on the same (UTC) day gets the same level.
+pub fn daily_seed(days_since_epoch: u64) -> u32 {
+    let mut rng = SimpleRng::new((days_since_epoch % (u32::MAX as u64)) as u32);
+    // Avoid small seeds, which are the campaign levels.
+    100_000 + rng.next_u32() % 900_000
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    #[test]
+    fn daily_seed_is_deterministic_and_varies_by_day() {
+        assert_eq!(daily_seed(20_000), daily_seed(20_000));
+        assert_ne!(daily_seed(20_000), daily_seed(20_001));
+        assert!(daily_seed(20_000) >= 100_000);
+    }
+}
+
 /// Result of physics-based level validation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationReport {
