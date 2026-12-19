@@ -1,6 +1,6 @@
 [package]
 name = "rustydave"
-version = "0.1.1"
+version = "0.5.0"
 edition = "2024"
 default-run = "rustydave"
 description = "A terminal-based platformer game written in Rust"
@@ -8,6 +8,8 @@ license = "MIT"
 repository = "https://github.com/pillow34/rustydave"
 keywords = ["game", "terminal", "platformer", "tui"]
 categories = ["games"]
+readme = "README.md"
+exclude = [".github/*", "docs/*"]
 
 [dependencies]
 crossterm = "0.29.0"
