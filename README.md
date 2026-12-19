@@ -12,6 +12,10 @@ cd rustydave
 cargo run              # classic graphics
 cargo run -- --ascii   # ASCII graphics
 cargo run -- 3         # start at level 3
+cargo run -- --continue  # resume at highest unlocked level
+cargo run -- --daily     # today's daily level
+cargo run -- --seed 42   # play/share a specific seed
+cargo run -- --endless   # endless mode past the campaign
 ```
 
 Prebuilt binaries and `cargo install` support are planned; see the project milestones.

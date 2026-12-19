@@ -18,3 +18,8 @@ right = ["Right", "d", "D"]
 jump = ["Up", "w", "W", "Space"]
 quit = ["Esc", "q", "Q"]
 restart = ["Enter"]
+
+[accessibility]
+color = true
+animations = true
+sound = false

@@ -38,6 +38,28 @@ pub struct PhysicsConfig {
     pub max_fall_speed: f32,
 }
 
+/// Accessibility and presentation options.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct AccessibilityConfig {
+    /// Use ANSI colours. Disable for monochrome terminals.
+    pub color: bool,
+    /// Animate collectibles/Dave. Disable to reduce flashing/motion.
+    pub animations: bool,
+    /// Play terminal-bell sounds on events. Off by default.
+    pub sound: bool,
+}
+
+impl Default for AccessibilityConfig {
+    fn default() -> Self {
+        AccessibilityConfig {
+            color: true,
+            animations: true,
+            sound: false,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct KeysConfig {
@@ -51,6 +73,8 @@ pub struct KeysConfig {
     pub quit: Vec<String>,
     /// Keys mapped to restarting or continuing to the next level.
     pub restart: Vec<String>,
+    /// Keys mapped to pausing/resuming.
+    pub pause: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -64,6 +88,9 @@ pub struct Config {
     /// Keyboard mapping configuration.
     #[serde(default)]
     pub keys: KeysConfig,
+    /// Accessibility and presentation options.
+    #[serde(default)]
+    pub accessibility: AccessibilityConfig,
 }
 
 fn default_max_level() -> u32 {
@@ -100,6 +127,7 @@ impl Default for KeysConfig {
             ],
             quit: vec!["Esc".to_string(), "q".to_string(), "Q".to_string()],
             restart: vec!["Enter".to_string()],
+            pause: vec!["p".to_string(), "P".to_string()],
         }
     }
 }
@@ -110,6 +138,7 @@ impl Default for Config {
             max_level: default_max_level(),
             physics: PhysicsConfig::default(),
             keys: KeysConfig::default(),
+            accessibility: AccessibilityConfig::default(),
         }
     }
 }
@@ -173,12 +202,13 @@ impl Config {
                 return Err(message.to_string());
             }
         }
-        let key_lists: [(&str, &[String]); 5] = [
+        let key_lists: [(&str, &[String]); 6] = [
             ("keys.left", &self.keys.left),
             ("keys.right", &self.keys.right),
             ("keys.jump", &self.keys.jump),
             ("keys.quit", &self.keys.quit),
             ("keys.restart", &self.keys.restart),
+            ("keys.pause", &self.keys.pause),
         ];
         for (name, list) in key_lists {
             if list.is_empty() {
@@ -1121,5 +1151,102 @@ mod validator_tests {
             let report = validate_level(&level, spawn, &Config::default());
             assert!(report.is_solvable(), "seed {seed}: {report:?}");
         }
+    }
+}
+
+/// Persistent player progress: high score, unlocked level, best times.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct SaveData {
+    pub high_score: i32,
+    pub unlocked_level: u32,
+    /// Best completion time in seconds, keyed by level/seed number.
+    pub best_times: std::collections::BTreeMap<String, f32>,
+}
+
+impl Default for SaveData {
+    fn default() -> Self {
+        SaveData {
+            high_score: 0,
+            unlocked_level: 1,
+            best_times: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl SaveData {
+    /// Default save location: $XDG_DATA_HOME/rustydave/save.toml,
+    /// ~/.local/share/rustydave/save.toml, or %APPDATA% on Windows.
+    pub fn default_path() -> Option<std::path::PathBuf> {
+        if let Ok(dir) = std::env::var("XDG_DATA_HOME")
+            && !dir.is_empty()
+        {
+            return Some(std::path::PathBuf::from(dir).join("rustydave/save.toml"));
+        }
+        if let Ok(dir) = std::env::var("APPDATA")
+            && !dir.is_empty()
+        {
+            return Some(std::path::PathBuf::from(dir).join("rustydave/save.toml"));
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(|h| std::path::PathBuf::from(h).join(".local/share/rustydave/save.toml"))
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|content| toml::from_str(&content).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let content = toml::to_string(self).map_err(|e| e.to_string())?;
+        fs::write(path, content).map_err(|e| e.to_string())
+    }
+
+    /// Records a level completion; returns true if it was a new best time.
+    pub fn record_completion(&mut self, level: u32, time_secs: f32, score: i32) -> bool {
+        self.high_score = self.high_score.max(score);
+        self.unlocked_level = self.unlocked_level.max(level + 1);
+        let key = level.to_string();
+        let best = self.best_times.entry(key).or_insert(f32::MAX);
+        if time_secs < *best {
+            *best = time_secs;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn save_round_trip_and_best_times() {
+        let dir = std::env::temp_dir().join(format!("rustydave-test-{}", std::process::id()));
+        let path = dir.join("save.toml");
+        let mut save = SaveData::default();
+        assert!(save.record_completion(3, 42.5, 1500));
+        assert!(!save.record_completion(3, 50.0, 1200));
+        assert!(save.record_completion(3, 40.0, 1600));
+        save.save_to(&path).unwrap();
+        let loaded = SaveData::load_from(&path);
+        assert_eq!(loaded, save);
+        assert_eq!(loaded.unlocked_level, 4);
+        assert_eq!(loaded.high_score, 1600);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_or_corrupt_save_is_default() {
+        let path = std::path::Path::new("/nonexistent/rustydave/save.toml");
+        assert_eq!(SaveData::load_from(path), SaveData::default());
     }
 }
