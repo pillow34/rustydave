@@ -7,7 +7,7 @@ use crossterm::{
     execute, queue,
     style::{Color, Print, ResetColor, SetForegroundColor},
     terminal::{
-        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
         enable_raw_mode, supports_keyboard_enhancement,
     },
 };
@@ -500,6 +500,69 @@ impl Game {
     }
 }
 
+/// Restores the terminal when dropped, including on error or panic paths
+/// that unwind through `main`. Without this, a failure after entering raw
+/// mode / the alternate screen leaves the user's terminal broken.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn setup(stdout: &mut io::Stdout) -> io::Result<Self> {
+        enable_raw_mode()?;
+        // From here on, failures must still restore the terminal, so create
+        // the guard before doing anything else that can fail.
+        let guard = TerminalGuard;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            cursor::Hide,
+            Clear(ClearType::All),
+        )?;
+        // Keyboard enhancement gives exact key-release events where the
+        // terminal supports it; ignore failure on legacy terminals.
+        let _ = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+        );
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        let _ = execute!(stdout, cursor::Show, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Minimum terminal size (columns, rows) needed to render the game.
+fn required_size(use_ascii: bool) -> (u16, u16) {
+    let width = LEVEL_WIDTH as u16 * if use_ascii { 2 } else { 1 };
+    // Title row + level + message row + score row.
+    let height = LEVEL_HEIGHT as u16 + 3;
+    (width, height)
+}
+
+fn terminal_fits(size: (u16, u16), use_ascii: bool) -> bool {
+    let (width, height) = required_size(use_ascii);
+    size.0 >= width && size.1 >= height
+}
+
+fn draw_too_small(stdout: &mut io::Stdout, size: (u16, u16), use_ascii: bool) -> io::Result<()> {
+    let (width, height) = required_size(use_ascii);
+    queue!(
+        stdout,
+        cursor::MoveTo(0, 0),
+        Clear(ClearType::All),
+        Print(format!(
+            "Terminal too small: Rusty Dave needs at least {width}x{height}, yours is {}x{}.\r\nResize the terminal to keep playing (Esc/Q to quit).",
+            size.0, size.1
+        ))
+    )?;
+    stdout.flush()
+}
+
 fn parse_args(args: &[String], max_level: u32) -> (u32, bool) {
     let mut start_level = 1;
     let mut use_ascii = false;
@@ -526,21 +589,9 @@ fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let (start_level, use_ascii) = parse_args(&args, config.max_level);
 
-    enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        cursor::Hide,
-        Clear(ClearType::All),
-    )?;
-
-    // Try to enable keyboard enhancement for better input handling (e.g. in Windows Terminal or modern Unix terminals)
-    // We ignore the error if it's not supported (e.g. in legacy Windows Console)
-    let _ = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
-    );
+    let guard = TerminalGuard::setup(&mut stdout)?;
+    let mut term_size = terminal::size().unwrap_or((0, 0));
 
     let mut game = Game::new(start_level, config, use_ascii);
     let mut last_tick = Instant::now();
@@ -553,28 +604,41 @@ fn main() -> io::Result<()> {
         last_tick = now;
 
         while event::poll(Duration::from_millis(0))? {
-            if let Event::Key(key_event) = event::read()? {
-                let ctrl_c = key_event.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key_event.code, KeyCode::Char('c') | KeyCode::Char('C'));
-                match key_event.kind {
-                    KeyEventKind::Press => {
-                        input.press(key_event.code, Instant::now(), false);
-                        if ctrl_c
-                            || game
-                                .config
-                                .key_matches(key_event.code, &game.config.keys.quit)
-                        {
-                            game.running = false;
+            match event::read()? {
+                Event::Resize(width, height) => {
+                    term_size = (width, height);
+                    queue!(stdout, Clear(ClearType::All))?;
+                }
+                Event::Key(key_event) => {
+                    let ctrl_c = key_event.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key_event.code, KeyCode::Char('c') | KeyCode::Char('C'));
+                    match key_event.kind {
+                        KeyEventKind::Press => {
+                            input.press(key_event.code, Instant::now(), false);
+                            if ctrl_c
+                                || game
+                                    .config
+                                    .key_matches(key_event.code, &game.config.keys.quit)
+                            {
+                                game.running = false;
+                            }
+                        }
+                        KeyEventKind::Repeat => {
+                            input.press(key_event.code, Instant::now(), true);
+                        }
+                        KeyEventKind::Release => {
+                            input.release(key_event.code);
                         }
                     }
-                    KeyEventKind::Repeat => {
-                        input.press(key_event.code, Instant::now(), true);
-                    }
-                    KeyEventKind::Release => {
-                        input.release(key_event.code);
-                    }
                 }
+                _ => {}
             }
+        }
+
+        if !terminal_fits(term_size, use_ascii) {
+            draw_too_small(&mut stdout, term_size, use_ascii)?;
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
         }
 
         let held = input.held_keys(Instant::now());
@@ -588,9 +652,7 @@ fn main() -> io::Result<()> {
         }
     }
 
-    let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-    execute!(stdout, cursor::Show, LeaveAlternateScreen)?;
-    disable_raw_mode()?;
+    drop(guard);
 
     if game.won {
         println!("CONGRATULATIONS! You escaped with the trophy!");
@@ -733,5 +795,15 @@ mod tests {
         input.press(KeyCode::Char(' '), t0, true); // OS repeat while held
         assert_eq!(input.take_newly_pressed().len(), 1);
         assert!(input.take_newly_pressed().is_empty());
+    }
+
+    #[test]
+    fn test_required_terminal_size() {
+        assert_eq!(required_size(false), (60, 23));
+        assert_eq!(required_size(true), (120, 23));
+        assert!(terminal_fits((80, 24), false));
+        assert!(!terminal_fits((80, 24), true));
+        assert!(!terminal_fits((120, 22), true));
+        assert!(terminal_fits((120, 23), true));
     }
 }
