@@ -293,6 +293,22 @@ impl Game {
             self.player.jump_buffer_timer = 0.0;
         }
 
+        // Substep physics so a long frame (dt is capped at 0.05s) cannot
+        // move Dave more than a fraction of a tile per step. Without this,
+        // a fast fall tunnels through one-tile platforms and hazards.
+        const MAX_STEP: f32 = 1.0 / 240.0;
+        let steps = (dt / MAX_STEP).ceil().max(1.0) as u32;
+        let step_dt = dt / steps as f32;
+        for _ in 0..steps {
+            self.step_physics(step_dt, jump_pressed);
+            if self.is_dead || self.level_complete {
+                break;
+            }
+        }
+    }
+
+    /// One physics substep: gravity, movement, collision and tile interaction.
+    fn step_physics(&mut self, dt: f32, jump_pressed: bool) {
         // Gravity with variable jump height
         let gravity = if self.player.vy < 0.0 && !jump_pressed {
             self.config.physics.gravity * self.config.physics.jump_release_gravity_mult
@@ -805,5 +821,57 @@ mod tests {
         assert!(!terminal_fits((80, 24), true));
         assert!(!terminal_fits((120, 22), true));
         assert!(terminal_fits((120, 23), true));
+    }
+
+    fn empty_level_game() -> Game {
+        let mut game = Game::new(1, Config::default(), false);
+        game.start_timer = 0.0;
+        game.level = [[Tile::Empty; LEVEL_WIDTH]; LEVEL_HEIGHT];
+        game
+    }
+
+    #[test]
+    fn test_fast_fall_does_not_tunnel_through_platform() {
+        let mut game = empty_level_game();
+        game.level[15].fill(Tile::Wall);
+        game.player.x = 10.0;
+        game.player.y = 12.0;
+        game.player.vy = 200.0; // far above terminal velocity
+        // One long frame: previously Dave moved ~2.5 tiles and could skip
+        // straight through the one-tile platform.
+        game.update(0.05, &HashSet::new(), &HashSet::new());
+        assert!(
+            game.player.y < 15.0,
+            "Dave tunnelled to y={}",
+            game.player.y
+        );
+        assert!(game.player.on_ground);
+    }
+
+    #[test]
+    fn test_fast_fall_does_not_skip_hazard() {
+        let mut game = empty_level_game();
+        game.level[15].fill(Tile::Wall);
+        game.level[14][10] = Tile::Hazard;
+        game.player.x = 10.0;
+        game.player.y = 12.0;
+        game.player.vy = 200.0;
+        game.update(0.05, &HashSet::new(), &HashSet::new());
+        assert!(game.is_dead, "hazard interaction was skipped");
+    }
+
+    #[test]
+    fn test_terminal_velocity_caps_fall_speed() {
+        let mut game = empty_level_game();
+        game.player.x = 10.0;
+        game.player.y = 2.0;
+        game.player.vy = 0.0;
+        for _ in 0..120 {
+            game.update(1.0 / 60.0, &HashSet::new(), &HashSet::new());
+            assert!(game.player.vy <= game.config.physics.max_fall_speed);
+            if game.player.y > 17.0 {
+                break;
+            }
+        }
     }
 }
